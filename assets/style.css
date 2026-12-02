@@ -7,6 +7,24 @@
 }
 * { box-sizing: border-box }
 body, h1, h2, p, dl, dd { margin: 0 }
+body {
+  --Dash-Fill-Inverse-Strong: var(--well);
+  --Dash-Fill-Inverse-strong: var(--well);
+  --Dash-Stroke-Strong: #414150;
+  --Dash-Stroke-Weak: var(--line);
+  --Dash-Text-Primary: var(--ink);
+  --Dash-Text-Strong: var(--ink);
+  --Dash-Text-Weak: var(--muted);
+  --Dash-Text-Disabled: var(--muted);
+  --Dash-Fill-Interactive-Strong: var(--accent);
+  --Dash-Fill-Interactive-Weak: #292834;
+  --Dash-Fill-Primary-Hover: #302e3d;
+  --Dash-Fill-Primary-Active: #393649;
+  --Dash-Fill-Disabled: var(--well);
+}
+.dash-slider-container input, input.dash-range-slider-input {
+  background-color: var(--well); color: var(--ink); border-color: var(--Dash-Stroke-Strong);
+}
 button, input { font: inherit }
 .setup { max-width: 1680px; margin: auto; padding: clamp(20px,3vw,50px) clamp(18px,4vw,72px) 22px }
 header, .brand, .data-bar, .stats, .settings-row, .network-heading, .legend, .legend span, .map-key {
@@ -31,6 +49,14 @@ label, .field > span { display:block; color:#c9c9d6; font-size:.875rem }
 .stats strong { font-size:clamp(1.2rem,2.1vw,2rem); font-variant-numeric:tabular-nums; line-height:1.18; font-weight:550 }
 .stats span,.hint,small,.network-heading span { color:var(--muted); font-size:.8125rem }
 .controls { border-block:1px solid var(--line) }
+.comparison { margin:1rem 0; padding-bottom:1rem; border-bottom:1px solid var(--line) }
+.comparison p { font-size:.9rem; margin:.35rem 0 }
+.topic-strip { display:flex; height:14px; border-radius:3px; overflow:hidden; margin:.3rem 0 .7rem }
+.topic-strip span { flex:1 1 0; min-width:0 }
+.comparison table { width:100%; border-collapse:collapse; margin:.5rem 0; font-variant-numeric:tabular-nums }
+.comparison th, .comparison td { text-align:left; padding:.35rem .5rem; border-bottom:1px solid var(--line) }
+.comparison th[scope=row] { width:46%; font-size:.85rem; font-weight:500 }
+.comparison td { width:27%; font-size:.82rem }
 .settings-row { padding:14px 0; gap:clamp(12px,2vw,32px); flex-wrap:wrap; align-items:flex-end }
 h2 { font-size:1.12rem; font-weight:580; letter-spacing:-.035em }
 .settings-row h2 { align-self:center; margin-right:auto }
@@ -67,7 +93,7 @@ summary small { margin-left:12px }
 .network-heading span { overflow-wrap:anywhere }
 .network-heading a { pointer-events:auto; margin-left:auto; color:#dcd1ff; font-size:.875rem; text-decoration:none }
 .map-key { bottom:16px; align-items:flex-end; justify-content:space-between }
-.legend { flex-wrap:wrap; gap:5px 14px; padding:7px 12px }
+.legend { flex-wrap:wrap; gap:5px 14px; padding:7px 12px; max-height:18vh; overflow-y:auto; pointer-events:auto }
 .legend span { gap:5px; font-size:.8125rem; color:#dddde7 }
 .legend i { height:8px; width:8px; border-radius:100% }
 #drawer[hidden] { display:none }
