@@ -25,5 +25,6 @@
 
 ## Future work
 
+- [ ] **Simplify Render deployment.** Check in the build and start commands so the dashboard can launch from the repo without pasting inline Python. Prepare embeddings during the build, serve on `0.0.0.0:$PORT`, and verify that pushing an updated CSV to `main` refreshes the hosted graph.
 - [ ] After data collection, validate automatic weights against held-out human judgments of which reels share a subject. Check description-only and metadata-rich rows separately.
 - [ ] **Evaluate reel video embeds.** Check Instagram's supported embedding options using eligible public reel URLs. Load a player on demand. Retain a usable link or missing-value placeholder when playback is unavailable.
