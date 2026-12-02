@@ -10,6 +10,7 @@ from embeddings import combine
 
 TOPIC_NEIGHBORS = 5
 SEED = 19
+TAG_WEIGHT = 9
 NODE_GAP = 22
 PALETTE = ["#ff6074", "#87c9ff", "#64db75", "#f1cf55", "#d879df", "#65d7c3",
            "#efa75f", "#ac94e8", "#aed56b", "#ed93ac", "#70a4d7"]
@@ -85,8 +86,74 @@ def build_graph(reels, vectors, weights, k, resolution, diameters):
     return elements, neighbors, active
 
 
+def build_tag_graph(reels, vectors, weights, k, diameters):
+    """Use exact tag membership for clouds and a 9:1 tag/content neighbor score."""
+    content_ids, distances, fields = combine(reels, vectors, weights)
+    indices = {rid: i for i, rid in enumerate(content_ids)}
+    labels, clouds, groups = {}, {}, {}
+    for rid, row in reels.items():
+        tag = " ".join(row.get("Tag", "").split())
+        group = labels.setdefault(tag.casefold(), "Tag · " + tag) if tag else "Untagged"
+        groups[rid] = group
+        clouds.setdefault(group, []).append(rid)
+
+    positions = {}
+    gap = max(diameters.values(), default=44) + NODE_GAP * 3
+    x = y = row_height = 0
+    columns = max(1, math.ceil(math.sqrt(len(clouds))))
+    for n, group in enumerate(sorted(clouds)):
+        members = clouds[group]
+        scored = [rid for rid in members if rid in indices]
+        idx = [indices[rid] for rid in scored]
+        local = spaced_positions(scored, topic_positions(distances[np.ix_(idx, idx)]), diameters)
+        remainder = [rid for rid in members if rid not in local]
+        pitch = max(diameters[rid] for rid in members) + NODE_GAP
+        bottom = max((py for _, py in local.values()), default=-pitch) + pitch
+        width = max(1, math.ceil(math.sqrt(len(remainder))))
+        for j, rid in enumerate(remainder):
+            local[rid] = ((j % width) * pitch, bottom + (j // width) * pitch)
+        left = min(px - diameters[r]/2 for r, (px, py) in local.items())
+        top = min(py - diameters[r]/2 for r, (px, py) in local.items())
+        right = max(px + diameters[r]/2 for r, (px, py) in local.items())
+        base = max(py + diameters[r]/2 for r, (px, py) in local.items())
+        if n and n % columns == 0:
+            x, y, row_height = 0, y + row_height + gap, 0
+        positions.update({r: {"x": float(x + px - left), "y": float(y + py - top)}
+                          for r, (px, py) in local.items()})
+        x += right - left + gap
+        row_height = max(row_height, base - top)
+
+    elements = [{"data": {"id": r, "label": r, "tag": row.get("Tag", "").strip(),
+                          "cluster": groups[r], "scored": groups[r] != "Untagged"},
+                 "position": positions[r]} for r, row in reels.items()]
+    neighbors, edges = {}, set()
+    for rid in reels:
+        ranking = []
+        for other in reels:
+            if other == rid:
+                continue
+            same = groups[rid] == groups[other] != "Untagged"
+            if rid in indices and other in indices:
+                distance = float(distances[indices[rid], indices[other]])
+                if "Untagged" not in (groups[rid], groups[other]):
+                    distance = (distance + (0 if same else TAG_WEIGHT)) / (1 + TAG_WEIGHT)
+            elif same:
+                distance = 1 / (1 + TAG_WEIGHT)  # neutral content similarity
+            else:
+                continue
+            ranking.append((distance, other))
+        ranking.sort()
+        neighbors[rid] = [(other, d) for d, other in ranking]
+        for d, other in ranking[:k]:
+            a, b = sorted((rid, other))
+            if (a, b) not in edges:
+                edges.add((a, b))
+                elements.append({"data": {"id": f"edge-{a}-{b}", "source": a, "target": b, "distance": d}})
+    return elements, neighbors, fields
+
+
 def colors(values):
-    neutral = {"Unscored": "#566676", "Unclustered": "#99a6b7", "Untagged": "#8db4c2"}
+    neutral = {"Unscored": "#566676", "Unclustered": "#99a6b7", "Untagged": "#68717c"}
     groups = sorted(set(values), key=lambda g: (0, int(g[6:])) if g.startswith("Group ") and g[6:].isdigit() else (1, g))
     palette = {}
     for index, group in enumerate(g for g in groups if g not in neutral):

@@ -29,10 +29,15 @@ def parse_count(value):
 
 
 def datasets(extra=None):
-    paths = {p.resolve() for p in (ROOT / "data").glob("*") if p.is_file() and p.suffix.lower() == ".csv"}
-    if extra is not None:
+    paths = {p.resolve() for p in (ROOT / "data").rglob("*") if p.is_file() and p.suffix.lower() == ".csv"}
+    if extra is not None and extra.is_file():
         paths.add(extra.resolve())
     return sorted(paths, key=lambda p: (p.name.casefold(), str(p)))
+
+
+def dataset_label(path):
+    folder = (ROOT / "data").resolve()
+    return str(path.relative_to(folder)) if path.is_relative_to(folder) else str(path)
 
 
 def default_csv():
