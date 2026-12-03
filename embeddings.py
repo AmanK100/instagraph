@@ -22,7 +22,7 @@ PREPROCESS = "token-chunks-mean-v1"
 AI = "Meta AI summary (About this reel)"
 HUMAN = "Human summary"
 IDENTITIES = ("Poster username", "Audio used")
-DEFAULTS = {AI: 4, HUMAN: 4, "Community note": 1, "Poster username": 0.25,
+DEFAULTS = {AI: 4, HUMAN: 12, "Community note": 1, "Poster username": 0.25,
             "Audio used": 0.25, "Caption": 0, "Hashtags": 1, "Recommended search": 1,
             **{f"Top comment {i}": 0.1 for i in range(1, 11)}}
 MODEL_LOCK = threading.Lock()

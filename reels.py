@@ -66,5 +66,5 @@ def load_reels(path):
         rid = str(int(rid))
         if rid in reels:
             raise ValueError(f"Duplicate Reel # {rid} near line {reader.line_num}.")
-        reels[rid] = {k: v or "" for k, v in row.items()}
+        reels[rid] = {k: v or "" for k, v in row.items() if k != "Tag"}
     return reels, hashlib.sha256(raw).hexdigest()

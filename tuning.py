@@ -48,10 +48,14 @@ def tune_weights(rows, vectors):
             continue
         # Shrink small samples toward their defaults. Limit the ten comment fields'
         # combined influence; retain semantic anchors even for weak agreement.
-        ceiling = 6 if field in (AI, HUMAN) else .2 if field.startswith("Top comment") else 2
-        floor = 2 if field in (AI, HUMAN) else 0
+        if field == HUMAN:
+            floor, ceiling = 10, 14
+        elif field == AI:
+            floor, ceiling = 2, 6
+        else:
+            floor, ceiling = 0, .2 if field.startswith("Top comment") else 2
         estimate = floor + (ceiling - floor) * max(0, agreement)
         reliability = len(keys) / (len(keys) + 24)
         weights[field] = round(prior + reliability * (estimate - prior), 4)
         evidence[field]["agreement"] = round(agreement, 4)
-    return weights, {"method": "summary-agreement-v1", "fields": evidence}
+    return weights, {"method": "summary-agreement-v2", "fields": evidence}

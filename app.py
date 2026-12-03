@@ -9,7 +9,7 @@ import dash_cytoscape as cyto
 from dash import ClientsideFunction, Dash, Input, Output, State, ctx, dcc, html, no_update
 
 from embeddings import AI, DEFAULTS, text_vectors
-from graph import TAG_WEIGHT, build_graph, build_tag_graph, colors
+from graph import build_graph, colors
 from group_names import name_groups
 from reels import METRICS, dataset_label, datasets, default_csv, load_reels, parse_count
 from research import save_run
@@ -34,7 +34,7 @@ def session(path):
     return next((kind for kind in SCROLLS if path.stem.casefold().startswith(kind)), None)
 
 
-def snapshot(paths, weights, k, resolution, grouping="tag"):
+def snapshot(paths, weights, k, resolution):
     rows, sources, order = {}, {}, {}
     for path in paths:
         records, digest = load_reels(path)
@@ -59,13 +59,9 @@ def snapshot(paths, weights, k, resolution, grouping="tag"):
     tuning = None
     if weights is None:
         weights, tuning = tune_weights(rows, vectors)
-    if grouping == "tag":
-        elements, _, _ = build_tag_graph(rows, vectors, weights, k, diameters)
-        names = {}
-    else:
-        elements, neighbors, fields = build_graph(rows, vectors, weights, k, resolution, diameters)
-        names = name_groups(rows, elements, neighbors, fields)
-    run = save_run(sources, weights, k, resolution, tuning, grouping)
+    elements, neighbors, fields = build_graph(rows, vectors, weights, k, resolution, diameters)
+    names = name_groups(rows, elements, neighbors, fields)
+    run = save_run(sources, weights, k, resolution, tuning)
     counts = Counter(e["data"]["cluster"] for e in elements if "position" in e)
     palette = colors(counts)
     clusters = {e["data"]["id"]: e["data"]["cluster"] for e in elements if "position" in e}
@@ -88,8 +84,7 @@ def snapshot(paths, weights, k, resolution, grouping="tag"):
     return {"file": " + ".join(sources), "rows": rows, "similarity_links": similarity_links,
             "scroll_order": {kind: [int(rid[1:]) for rid in sequence] for kind, sequence in order.items()},
             "fields": list(dict.fromkeys(field for row in rows.values() for field in row)),
-            "elements": elements, "counts": counts, "group_names": names, "grouping": grouping,
-            "scored": sum(e["data"]["scored"] for e in elements if "position" in e), "engagement": engagement,
+            "elements": elements, "counts": counts, "group_names": names, "scored": len(neighbors), "engagement": engagement,
             "run": run, "weights": weights, "tuning": tuning, "k": k, "resolution": resolution}
 
 
@@ -146,10 +141,8 @@ def stylesheet(data, mode, focus, visible=()):
 
 def stats(data):
     total = len(data["rows"])
-    tags = data["grouping"] == "tag"
-    missing = "Untagged" if tags else "Unscored"
-    counts = [(total, "Reels"), (data["scored"], "Tagged" if tags else "Scored"), (total - data["scored"], missing),
-              (len(data["counts"]) - int(missing in data["counts"]), "Groups"),
+    counts = [(total, "Reels"), (data["scored"], "Scored"), (total - data["scored"], "Unscored"),
+              (len(data["counts"]) - int("Unscored" in data["counts"]), "Groups"),
               (data["similarity_links"], "Similarity links")]
     return [html.Div([html.Strong(n), html.Span(label)]) for n, label in counts]
 
@@ -165,21 +158,18 @@ def comparison(data):
     clusters = {e["data"]["id"]: e["data"]["cluster"] for e in data["elements"] if "position" in e}
     palette = colors(data["counts"])
     counts, summaries = {}, []
-    tagged = data["grouping"] == "tag"
-    valid = "tagged" if tagged else "scored"
-    missing = "Untagged" if tagged else "Unscored"
     for kind, (label, _) in SCROLLS.items():
         order = data["scroll_order"][kind]
         count = Counter(clusters[kind[0].upper() + str(i)] for i in order)
-        count.pop(missing, None)
+        count.pop("Unscored", None)
         counts[kind] = count
         total = count.total()
-        detail = f"No {valid} reels"
+        detail = "No scored reels"
         if total:
             shares = [n / total for n in count.values()]
             effective = math.exp(-sum(p * math.log(p) for p in shares))
             detail = f"{effective:.2f} effective groups · largest group {max(shares):.0%}"
-        summaries.append(html.P([html.Strong(label + " · "), f"{total}/{len(order)} {valid} · {detail}"]))
+        summaries.append(html.P([html.Strong(label + " · "), f"{total}/{len(order)} scored · {detail}"]))
         cells = []
         for index in order:
             group = clusters[kind[0].upper() + str(index)]
@@ -189,7 +179,7 @@ def comparison(data):
                                   **{"aria-label": f"{label}, topic groups in scroll order"}))
     chart = []
     for group in palette:
-        if group == missing:
+        if group == "Unscored":
             continue
         cells = []
         for count in counts.values():
@@ -199,8 +189,8 @@ def comparison(data):
                                                   "background": palette[group]}),
                                   f"{n} ({share:.0%})" if total else "—"]))
         chart.append(html.Tr([html.Th(group_label(group, data), scope="row"), *cells]))
-    return [*summaries, html.P(f"Each mark is one scroll, in encounter order. Gray marks are {missing.lower()}. "
-                               f"Higher effective group counts indicate a more varied mix. Percentages use {valid} reels only."),
+    return [*summaries, html.P("Each mark is one scroll, in encounter order. Gray marks are unscored. "
+                               "Higher effective group counts indicate a more varied mix. Percentages use scored reels only."),
             html.Details([html.Summary("Compare topic shares"),
                           html.Table([html.Thead(html.Tr([html.Th("Topic group"), html.Th("Active"), html.Th("Passive")])),
                                       html.Tbody(chart)])])]
@@ -252,11 +242,7 @@ def controls(initial):
                for i, f in enumerate(FIELDS)]
     return html.Section([
         html.Div([html.H2("Graph settings"),
-                  html.Div([html.Label("Group by", htmlFor="grouping"),
-                            picker([{"label": "CSV tag", "value": "tag"},
-                                    {"label": "Automatic topics", "value": "auto"}], "tag", "grouping")],
-                           className="size-control"),
-                  number_field("Group resolution", "resolution", 1, min=.1, max=5, step=.1, disabled=True),
+                  number_field("Group resolution", "resolution", 1, min=.1, max=5, step=.1),
                   number_field("Visible neighbors", "k", 5, min=1, step=1),
                   html.Div([html.Label("Node size", htmlFor="size"),
                             picker([{"label": v, "value": k} for k,v in SIZE_OPTIONS.items()], "uniform", "size")],
@@ -267,16 +253,14 @@ def controls(initial):
                           {"label": "Manual", "value": "manual"}], value="auto", inline=True),
                       html.P(tuning_status(initial), id="tuning-status"),
                       html.Div(weights, className="weights")]),
+        html.P("Human summary has the strongest default and automatic weight. Include the topic and describe what happens."),
         html.Details([html.Summary("How group names are chosen"), html.P(
-            f"CSV tag mode uses your Tag column for cloud names and weights exact tag matches {TAG_WEIGHT}:1 "
-            "against content for links between tagged reels. Fill Tag and reload to see those clouds. "
-            "Automatic topics use group resolution and get up to three keywords from their reels. Enabled summaries come first, "
+            "Each group gets up to three keywords from its reels. Enabled summaries come first, "
             "then other enabled text if summaries are missing. A shared keyword occurs in at least "
             "two distinct descriptions and is more common in this group. When shared keywords are "
             "scarce, representative details come from the third of reels closest to the group by "
             "average cosine distance. Select a reel to see the counts and examples for each keyword.")]),
-        html.Div("" if initial["scored"] else "Fill the CSV Tag column and reload to see tag clouds.",
-                 id="error", role="alert")], className="controls", id="settings")
+        html.Div(id="error", role="alert")], className="controls", id="settings")
 
 
 def create_app(path=None):
@@ -348,10 +332,9 @@ def create_app(path=None):
                   Output("comparison","children"), Output("tuning-status","children"),
                   *[Output(f"weight-{i}", "value") for i in range(len(FIELDS))],
                   Input("file","value"), Input("apply","n_clicks"), Input("reload","n_clicks"), Input("weight-mode","value"),
-                  Input("grouping","value"),
                   State("dataset","data"), State("k","value"), State("resolution","value"),
                   *[State(f"weight-{i}","value") for i in range(len(FIELDS))], prevent_initial_call=True)
-    def update(selected, _apply, _reload, mode, grouping, previous, k, resolution, *values):
+    def update(selected, _apply, _reload, mode, previous, k, resolution, *values):
         try:
             available = choices()
             if selected not in available:
@@ -364,21 +347,16 @@ def create_app(path=None):
                 weights = dict(zip(FIELDS, values))
             else:
                 weights, k, resolution = previous["weights"], previous["k"], previous["resolution"]
-            data = snapshot(available[selected], None if mode == "auto" else weights, int(k), float(resolution), grouping)
+            data = snapshot(available[selected], None if mode == "auto" else weights, int(k), float(resolution))
         except (ValueError, OSError) as exc:
             return (no_update,) * 4 + (f"Could not load settings or dataset. {exc}",) + (no_update,) * (2 + len(FIELDS))
-        message = "" if data["scored"] else ("Fill the CSV Tag column and reload to see tag clouds." if grouping == "tag"
-                                             else "No scored reels. Enable a text field with recorded data.")
+        message = "" if data["scored"] else "No scored reels. Enable a text field with recorded data."
         return (data, data["elements"], stats(data), data["file"], message, comparison(data), tuning_status(data),
                 *[data["weights"][f] for f in FIELDS])
 
     @app.callback(*[Output(f"weight-{i}", "disabled") for i in range(len(FIELDS))], Input("weight-mode", "value"))
     def lock_weights(mode):
         return [mode == "auto"] * len(FIELDS)
-
-    @app.callback(Output("resolution", "disabled"), Input("grouping", "value"))
-    def lock_resolution(grouping):
-        return grouping == "tag"
 
     @app.callback(Output("focus","data"), Input("network","tapNode"), Input("network","tapEdge"),
                   Input("close","n_clicks"), Input("dataset","data"), prevent_initial_call=True)
@@ -419,7 +397,7 @@ def create_app(path=None):
                 focus = None
         elif focus and "source" in focus:
             content = [html.H2(f"#{focus['source']} and #{focus['target']}"),
-                       html.P(f"{'Tag-mode distance' if data['grouping'] == 'tag' else 'Cosine distance'} · {focus['distance']:.6f}")]
+                       html.P(f"Cosine distance · {focus['distance']:.6f}")]
         elif focus:
             content = inspector(focus["id"], data, focus["cluster"])
         palette = colors(data["counts"])
