@@ -36,8 +36,10 @@ window.dash_clientside.scrolls = {
             const index = order.findLast(index => index <= step);
             if (index !== undefined) {
                 const id = kind[0].toUpperCase() + index;
+                const color = kind === "active" ? "#ff4747" : "#458aff";
                 styles.push({selector: `node[id = "${id}"]`, style: {
-                    "border-width": 5, "border-color": kind === "active" ? "#ff4747" : "#458aff",
+                    "border-width": 6, "border-color": color,
+                    "underlay-color": color, "underlay-opacity": 0.26, "underlay-padding": 9,
                     "opacity": 1, "z-index": 11
                 }});
             }

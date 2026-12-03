@@ -131,9 +131,11 @@ def stylesheet(data, mode, focus, visible=()):
         styles.append({"selector": f'edge[id = "{edge_id}"]', "style": {"opacity": 0.95, "width": 2.8}})
     for kind, (_, color) in SCROLLS.items():
         styles.append({"selector": f"edge.{kind}", "style": {
-            "display": "none", "width": 3, "opacity": 1,
+            "display": "none", "width": 6, "opacity": 1,
             "curve-style": "unbundled-bezier", "control-point-distances": 26,
-            "line-style": "solid",
+            "line-style": "solid", "arrow-scale": 1.25,
+            "underlay-color": color, "underlay-padding": 9, "underlay-opacity": 0.12,
+            "overlay-color": color, "overlay-padding": 4, "overlay-opacity": 0.26,
             "line-color": color, "target-arrow-color": color, "target-arrow-shape": "triangle",
             "z-index": 10}})
     return styles
