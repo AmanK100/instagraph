@@ -1,51 +1,36 @@
 """Local Dash interface for exploring reel datasets."""
 import argparse
 import math
-from collections import Counter
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import dash_cytoscape as cyto
-from dash import ClientsideFunction, Dash, Input, Output, State, ctx, dcc, html, no_update
+from dash import ALL, ClientsideFunction, Dash, Input, Output, State, ctx, dcc, html, no_update
 
-from embeddings import AI, DEFAULTS, text_vectors
-from graph import build_graph, colors
-from group_names import name_groups
-from reels import METRICS, dataset_label, datasets, default_csv, load_reels, parse_count
+from graph import build_graph
+from reels import AI, METRICS, dataset_label, datasets, default_csv, load_reels, parse_count
 from research import save_run
-from tuning import tune_weights
 
-FIELDS = list(DEFAULTS)
+PAGE_TITLE = "Instagram Reels Graph Visualization"
+DEFAULT_SIZE_MODE = "max-log"
 DEFAULT_NODE_DIAMETER = 44
 MAX_NODE_DIAMETER = DEFAULT_NODE_DIAMETER * (57 / 18)
 SIZE_OPTIONS = {
     "uniform": "Uniform",
     "max": "Maximum · linear",
-    "max-log": "Maximum · log",
+    "max-log": "Popularity · max engagement (log)",
     "min": "Minimum · linear",
     "min-log": "Minimum · log",
 }
 
 
-SCROLLS = {"active": ("Active Scrolling", "#ff4747"), "passive": ("Passive Scrolling", "#458aff")}
-
-
-def session(path):
-    return next((kind for kind in SCROLLS if path.stem.casefold().startswith(kind)), None)
-
-
-def snapshot(paths, weights, k, resolution):
-    rows, sources, order = {}, {}, {}
-    for path in paths:
-        records, digest = load_reels(path)
-        sources[dataset_label(path)] = digest
-        kind = session(path)
-        prefix = kind[0].upper() if kind else ""
-        for index in sorted(records, key=int):
-            rid = prefix + index
-            rows[rid] = records[index]
-            if kind:
-                order.setdefault(kind, []).append(rid)
+def snapshot(path):
+    records, digest = load_reels(path)
+    order = sorted(records, key=int)
+    rows = {rid: records[rid] for rid in order}
+    sources = {dataset_label(path): digest}
+    steps = {rid: i for i, rid in enumerate(order, 1)}
     engagement = {}
     for rid, row in rows.items():
         observed = [parse_count(row.get(field)) for field in METRICS]
@@ -55,37 +40,17 @@ def snapshot(paths, weights, k, resolution):
     size_data = {"rows": rows, "engagement": engagement}
     modes = [sizes(size_data, mode) for mode in SIZE_OPTIONS]
     diameters = {rid: max(mode[rid] for mode in modes) for rid in rows}
-    vectors = text_vectors(rows)
-    tuning = None
-    if weights is None:
-        weights, tuning = tune_weights(rows, vectors)
-    elements, neighbors, fields = build_graph(rows, vectors, weights, k, resolution, diameters)
-    names = name_groups(rows, elements, neighbors, fields)
-    run = save_run(sources, weights, k, resolution, tuning)
-    counts = Counter(e["data"]["cluster"] for e in elements if "position" in e)
-    palette = colors(counts)
-    clusters = {e["data"]["id"]: e["data"]["cluster"] for e in elements if "position" in e}
+    elements, topics, counts, palette, classes = build_graph(rows, diameters)
+    run = save_run(sources)
     for element in elements:
-        edge = element["data"]
-        if "source" in edge:
-            group = clusters[edge["source"]]
-            if group == clusters[edge["target"]]:
-                edge["cloud_color"] = palette[group]
-    similarity_links = len(elements) - len(rows)
-    for kind, sequence in order.items():
-        for source, target in zip(sequence, sequence[1:]):
-            elements.append({"data": {"id": f"path-{source}-{target}", "source": source,
-                                      "target": target, "scroll": kind, "step": int(target[1:])}, "classes": kind})
-    for element in elements:
-        node = element["data"]
-        node["run"] = run
-        if "position" in element:
-            node["color"] = palette[node["cluster"]]
-    return {"file": " + ".join(sources), "rows": rows, "similarity_links": similarity_links,
-            "scroll_order": {kind: [int(rid[1:]) for rid in sequence] for kind, sequence in order.items()},
-            "fields": list(dict.fromkeys(field for row in rows.values() for field in row)),
-            "elements": elements, "counts": counts, "group_names": names, "scored": len(neighbors), "engagement": engagement,
-            "run": run, "weights": weights, "tuning": tuning, "k": k, "resolution": resolution}
+        item = element["data"]
+        item["run"] = run
+        item["step"] = (steps[item["id"]] if "position" in element else
+                        max(steps[item["source"]], steps[item["target"]]))
+    return {"file": dataset_label(path), "rows": rows, "similarity_links": len(elements) - len(rows),
+            "order": order, "topics": topics, "topic_classes": classes, "palette": palette,
+            "elements": elements, "counts": counts, "engagement": engagement,
+            "run": run}
 
 
 def sizes(data, mode):
@@ -101,112 +66,64 @@ def sizes(data, mode):
             for rid in data["rows"]}
 
 
-def stylesheet(data, mode, focus, visible=()):
+def stylesheet(data, mode, focus):
     styles = [
         {"selector": "node", "style": {"label": "data(label)", "font-family": "Arial",
          "font-size": 12, "font-weight": "bold", "text-valign": "center", "text-halign": "center",
-         "color": "#06070b", "background-color": "data(color)", "border-width": 1, "border-color": "#abb4ca"}},
-        {"selector": "edge", "style": {"width": 1.2, "line-color": "#98a9b9", "opacity": 0.22,
+         "color": "#fff", "text-outline-color": "#000", "text-outline-width": 3,
+         "background-color": "data(color)", "border-width": 1, "border-color": "#fff"}},
+        {"selector": "edge", "style": {"width": 5, "opacity": .38, "line-fill": "linear-gradient",
+                                       "line-gradient-stop-colors": "data(gradient)",
+                                       "line-gradient-stop-positions": "0% 50% 100%",
                                        "curve-style": "straight"}},
-        {"selector": "edge[cloud_color]", "style": {"width": 2, "line-color": "data(cloud_color)", "opacity": 0.68}},
-        {"selector": 'node[cluster = "Unscored"]', "style": {"shape": "round-rectangle", "color": "#f2f4ff"}},
     ]
     adjacent, links = set(), set()
     selected = (focus or {}).get("id")
     if selected:
         for element in data["elements"]:
             e = element["data"]
-            if not e.get("scroll") and selected in (e.get("source"), e.get("target")):
+            if selected in (e.get("source"), e.get("target")):
                 adjacent.update([e["source"], e["target"]])
                 links.add(e["id"])
         styles.append({"selector": "edge", "style": {"opacity": 0.06}})
     for rid, diameter in sizes(data, mode).items():
-        props = {"width": diameter, "height": diameter}
+        props = {"width": diameter, "height": diameter, "font-size": max(16, diameter * .38)}
         if selected and rid != selected:
             props.update({"opacity": 1 if rid in adjacent else 0.22})
         if rid == selected or rid in adjacent:
             props.update({"border-color": "#ffffff", "border-width": 4 if rid == selected else 2})
         styles.append({"selector": f'node[id = "{rid}"]', "style": props})
     for edge_id in links:
-        styles.append({"selector": f'edge[id = "{edge_id}"]', "style": {"opacity": 0.95, "width": 2.8}})
-    for kind, (_, color) in SCROLLS.items():
-        styles.append({"selector": f"edge.{kind}", "style": {
-            "display": "none", "width": 6, "opacity": 1,
-            "curve-style": "unbundled-bezier", "control-point-distances": 26,
-            "line-style": "solid", "arrow-scale": 1.25,
-            "underlay-color": color, "underlay-padding": 9, "underlay-opacity": 0.12,
-            "overlay-color": color, "overlay-padding": 4, "overlay-opacity": 0.26,
-            "line-color": color, "target-arrow-color": color, "target-arrow-shape": "triangle",
-            "z-index": 10}})
+        styles.append({"selector": f'edge[id = "{edge_id}"]', "style": {"opacity": .85, "width": 8}})
+    group = (focus or {}).get("group")
+    if group:
+        topic_class = data["topic_classes"][group]
+        color = data["palette"][group]
+        styles.extend([
+            {"selector": "node", "style": {"opacity": .15}},
+            {"selector": f"node.{topic_class}", "style": {"opacity": 1, "border-color": color, "border-width": 4,
+                "underlay-color": color, "underlay-padding": 7, "underlay-opacity": .25}},
+            {"selector": "edge", "style": {"opacity": .035}},
+            {"selector": f"edge.{topic_class}", "style": {"opacity": .85, "width": 8}},
+        ])
     return styles
 
 
 def stats(data):
     total = len(data["rows"])
-    counts = [(total, "Reels"), (data["scored"], "Scored"), (total - data["scored"], "Unscored"),
-              (len(data["counts"]) - int("Unscored" in data["counts"]), "Groups"),
-              (data["similarity_links"], "Similarity links")]
+    counts = [(total, "Reels"), (len(data["counts"]), "Recurring topics"),
+              (data["similarity_links"], "Topic links")]
     return [html.Div([html.Strong(n), html.Span(label)]) for n, label in counts]
 
 
-def group_label(group, data):
-    topic = data["group_names"].get(group)
-    return f"{group} · {topic['label']}" if topic else group
+def group_buttons(data):
+    return [html.Button([html.I(), f"{group} · {data['counts'][group]}"],
+                        id={"type": "group-button", "group": group}, n_clicks=0,
+                        style={"--group-color": color}, **{"aria-pressed": "false"})
+            for group, color in data["palette"].items()]
 
 
-def comparison(data):
-    if not all(data["scroll_order"].get(s) for s in SCROLLS):
-        return html.P("Select Active + Passive to compare both sessions in the same topic groups.")
-    clusters = {e["data"]["id"]: e["data"]["cluster"] for e in data["elements"] if "position" in e}
-    palette = colors(data["counts"])
-    counts, summaries = {}, []
-    for kind, (label, _) in SCROLLS.items():
-        order = data["scroll_order"][kind]
-        count = Counter(clusters[kind[0].upper() + str(i)] for i in order)
-        count.pop("Unscored", None)
-        counts[kind] = count
-        total = count.total()
-        detail = "No scored reels"
-        if total:
-            shares = [n / total for n in count.values()]
-            effective = math.exp(-sum(p * math.log(p) for p in shares))
-            detail = f"{effective:.2f} effective groups · largest group {max(shares):.0%}"
-        summaries.append(html.P([html.Strong(label + " · "), f"{total}/{len(order)} scored · {detail}"]))
-        cells = []
-        for index in order:
-            group = clusters[kind[0].upper() + str(index)]
-            cells.append(html.Span(title=f"Scroll {index} · {group_label(group, data)}",
-                                   style={"backgroundColor": palette[group]}))
-        summaries.append(html.Div(cells, className="topic-strip", role="img",
-                                  **{"aria-label": f"{label}, topic groups in scroll order"}))
-    chart = []
-    for group in palette:
-        if group == "Unscored":
-            continue
-        cells = []
-        for count in counts.values():
-            n, total = count[group], count.total()
-            share = n / total if total else 0
-            cells.append(html.Td([html.Div(style={"width": f"{100 * share}%", "height": "6px",
-                                                  "background": palette[group]}),
-                                  f"{n} ({share:.0%})" if total else "—"]))
-        chart.append(html.Tr([html.Th(group_label(group, data), scope="row"), *cells]))
-    return [*summaries, html.P("Each mark is one scroll, in encounter order. Gray marks are unscored. "
-                               "Higher effective group counts indicate a more varied mix. Percentages use scored reels only."),
-            html.Details([html.Summary("Compare topic shares"),
-                          html.Table([html.Thead(html.Tr([html.Th("Topic group"), html.Th("Active"), html.Th("Passive")])),
-                                      html.Tbody(chart)])])]
-
-
-def tuning_status(data):
-    if data["tuning"] is None:
-        return "Manual field weights."
-    metrics = data["tuning"]["fields"]
-    learned = sum(v["agreement"] is not None for v in metrics.values())
-    return f"Auto-tuned {learned} of {len(metrics)} fields against independent summaries. Other fields use defaults."
-
-
-def inspector(rid, data, group):
+def inspector(rid, data, primary_topic):
     row = data["rows"][rid]
     raw = row.get("Reel URL", "").strip()
     url = raw
@@ -218,111 +135,79 @@ def inspector(rid, data, group):
     except ValueError:
         linkable = False
     url_display = html.A(raw, href=url, target="_blank", rel="noopener noreferrer") if linkable else raw
-    entries = [("Reel URL", url_display)]
-    entries.append(("Topic group", group_label(group, data)))
-    topic = data["group_names"].get(group)
-    if topic:
-        for keyword in topic["keywords"]:
-            evidence = ", ".join(keyword["examples"])
-            entries.append((keyword["term"], f"{keyword['kind']} · {keyword['hits']} of {data['counts'][group]} reels · {evidence}"))
-    entries.extend((field, row.get(field, "")) for field in data["fields"] if field not in {"Reel #", "Reel URL"})
-    return [html.H2(f"Reel #{rid}"), html.Dl([html.Div([html.Dt(field), html.Dd(value or "Not recorded",
-            className="" if value else "missing")]) for field, value in entries])]
-
-
-def number_field(label, field_id, value, **options):
-    return html.Label([html.Span(label), dcc.Input(id=field_id, type="number", value=value, debounce=True,
-                                                  **options)], className="field")
+    details = [html.H2(f"Reel #{rid}")]
+    if linkable and parts.hostname.lower() in {"instagram.com", "www.instagram.com"}:
+        match = re.fullmatch(r"/(reel|p)/([a-zA-Z0-9_-]+)/?", parts.path)
+        if match:
+            embed_url = f"https://www.instagram.com/{match[1]}/{match[2]}/embed/"
+            details.append(html.Iframe(src=embed_url, title=f"Instagram reel {rid}",
+                                       style={"width": "100%", "height": "480px", "border": 0}))
+    preferred = ("Reel URL", "Caption", "Likes", "Comments", "Shares", AI, "Human summary")
+    fields = dict.fromkeys((*preferred, *row))
+    entries = [(field, url_display if field == "Reel URL" else row[field])
+               for field in fields if field != "Reel #" and row.get(field, "").strip()]
+    details.append(html.Dl([html.Div([html.Dt(field), html.Dd(value)]) for field, value in entries]))
+    details.append(html.H3("Topic memberships"))
+    if primary_topic:
+        details.append(html.P(f"Map color and position · {primary_topic}"))
+    terms = data["topics"][rid]
+    details.append(html.P(" · ".join(f"{term} ({data['counts'][term]} reels)" for term in terms)
+                          or "No recurring topic labels."))
+    return details
 
 
 def picker(options, value, name):
     return dcc.Dropdown(id=name, options=options, value=value, clearable=False, searchable=False)
 
 
-def controls(initial):
-    weights = [number_field("Meta AI summary" if f == AI else f, f"weight-{i}", initial["weights"][f], min=0, step="any", disabled=True)
-               for i, f in enumerate(FIELDS)]
+def controls():
     return html.Section([
         html.Div([html.H2("Graph settings"),
-                  number_field("Group resolution", "resolution", 1, min=.1, max=5, step=.1),
-                  number_field("Visible neighbors", "k", 5, min=1, step=1),
                   html.Div([html.Label("Node size", htmlFor="size"),
-                            picker([{"label": v, "value": k} for k,v in SIZE_OPTIONS.items()], "uniform", "size")],
-                           className="size-control"),
-                  html.Button("Apply settings", id="apply", className="primary")], className="settings-row"),
-        html.Details([html.Summary(["Field weights", html.Small("18 inputs")]),
-                      dcc.RadioItems(id="weight-mode", options=[{"label": "Automatic", "value": "auto"},
-                          {"label": "Manual", "value": "manual"}], value="auto", inline=True),
-                      html.P(tuning_status(initial), id="tuning-status"),
-                      html.Div(weights, className="weights")]),
-        html.P("Human summary has the strongest default and automatic weight. Include the topic and describe what happens."),
-        html.Details([html.Summary("How group names are chosen"), html.P(
-            "Each group gets up to three keywords from its reels. Enabled summaries come first, "
-            "then other enabled text if summaries are missing. A shared keyword occurs in at least "
-            "two distinct descriptions and is more common in this group. When shared keywords are "
-            "scarce, representative details come from the third of reels closest to the group by "
-            "average cosine distance. Select a reel to see the counts and examples for each keyword.")]),
+                            picker([{"label": v, "value": k} for k, v in SIZE_OPTIONS.items()],
+                                   DEFAULT_SIZE_MODE, "size")], className="size-control")],
+                 className="settings-row"),
+        html.P("Every pair of reels sharing a Human summary label has a link. "
+               "A reel’s first recurring label sets its map color. Click a link to see all shared labels."),
         html.Div(id="error", role="alert")], className="controls", id="settings")
 
 
 def create_app(path=None):
     starting = (path or default_csv()).resolve()
     def choices():
-        files = datasets(path)
-        folders = {}
-        for p in files:
-            kind = session(p)
-            if kind:
-                folders.setdefault(p.parent, {}).setdefault(kind, []).append(p)
-        result = {}
-        for folder, sessions in sorted(folders.items()):
-            if all(len(sessions.get(kind, [])) == 1 for kind in SCROLLS):
-                result[f"pair:{folder}"] = [sessions[kind][0] for kind in SCROLLS]
-        result.update({str(p): [p] for p in files})
-        return result
+        return {str(p): p for p in datasets(path)}
 
-    available = choices()
-    initial_choice = next(iter(available)) if path is None else str(starting)
-    app = Dash(__name__, title="Instagraph · Reel explorer", update_title=None)
-    initial = snapshot(available[initial_choice], None, 5, 1)
+    initial_choice = str(starting)
+    app = Dash(__name__, title=PAGE_TITLE, update_title=None)
+    initial = snapshot(starting)
 
     def layout():
-        options = []
-        for key, paths in choices().items():
-            label = dataset_label(paths[0])
-            if len(paths) == 2:
-                folder = Path(label).parent
-                label = f"{folder} · Active + Passive" if folder != Path(".") else "Active + Passive"
-            options.append({"label": label, "value": key})
+        options = [{"label": dataset_label(p), "value": key} for key, p in choices().items()]
         return html.Main([
             dcc.Store(id="dataset", data=initial), dcc.Store(id="focus"),
             dcc.Store(id="base-style"), dcc.Interval(id="clock", interval=450, disabled=True),
-            html.Div([html.Header([html.H1("Instagraph"),
-                                   html.Span("Instagram Reels research")]),
-                      html.Div([html.Div([html.Label("Dataset or pair", htmlFor="file"),
+            html.Div([html.Header(html.H1(PAGE_TITLE)),
+                      html.Div([html.Div([html.Label("Dataset", htmlFor="file"),
                                           picker(options, initial_choice, "file")], className="dataset-picker"),
                                 html.Button("Reload data", id="reload"),
                                 html.Div(stats(initial), id="stats", className="stats")], className="data-bar"),
-                      controls(initial),
-                      html.Section([html.H2("Topic variety by session"),
-                                    html.Div(comparison(initial), id="comparison")], className="comparison"),
-                      dcc.Checklist(id="paths", options=[
-                          {"label": html.Span(label, style={"color": color, "marginRight": "1em"}), "value": kind}
-                          for kind, (label, color) in SCROLLS.items()], value=[], inline=True),
-                      html.Div([html.Button("Play", id="play", disabled=True),
-                                html.Div(dcc.Slider(id="step", min=1, max=1, value=1, step=1,
-                                                    marks=None, disabled=True, updatemode="drag"),
-                                         style={"flex": "1", "minWidth": 0}),
-                                html.Span(id="step-label", style={"fontVariantNumeric": "tabular-nums"})],
-                               style={"display": "flex", "alignItems": "center", "gap": "1rem"})], className="setup"),
+                      controls()], className="setup"),
             html.Section([
-                html.Div([html.H2("Similarity network"), html.Span(id="current-file", children=initial["file"]),
+                html.H2("Reel playback"),
+                html.Button("Play", id="play", disabled=True),
+                html.Div(dcc.Slider(id="step", min=0, max=max(1, len(initial["order"])), value=0, step=1,
+                                    marks=None, disabled=True, updatemode="drag"), className="playback-slider"),
+                html.Span(id="step-label"), html.Span(id="topic-window"),
+            ], className="playback-toolbar"),
+            html.Section([
+                html.Div([html.H2("Shared topics"), html.Span(id="current-file", children=initial["file"]),
                           html.A("Graph settings", href="#settings")],
                          className="network-heading"),
-                cyto.Cytoscape(id="network", elements=initial["elements"], stylesheet=stylesheet(initial,"uniform",None),
-                               layout={"name": "preset", "fit": True, "padding": 36}, minZoom=.08, maxZoom=10,
+                cyto.Cytoscape(id="network", elements=initial["elements"], stylesheet=stylesheet(initial, DEFAULT_SIZE_MODE, None) + [{"selector": "[step]", "style": {"visibility": "hidden"}}],
+                               autolock=True, autoungrabify=True, layout={"name": "preset", "fit": True, "padding": 36}, minZoom=.08, maxZoom=10,
                                responsive=True, style={"width": "100%", "height": "100%"}),
-                html.Div([html.Div(id="legend", className="legend"), html.Small(id="size-note")], className="map-key"),
+                html.Div([html.Div(group_buttons(initial), id="legend", className="legend",
+                                   role="group", **{"aria-label": "Highlight a topic group"}), html.Small(id="size-note")], className="map-key"),
                 html.Aside([html.Button("Close", id="close", className="close"),
                             html.Div(id="inspect")], id="drawer", hidden=True, **{"aria-label":"Reel inspector"}),
             ], className="map"),
@@ -331,38 +216,35 @@ def create_app(path=None):
 
     @app.callback(Output("dataset","data"), Output("network","elements"), Output("stats","children"),
                   Output("current-file","children"), Output("error","children"),
-                  Output("comparison","children"), Output("tuning-status","children"),
-                  *[Output(f"weight-{i}", "value") for i in range(len(FIELDS))],
-                  Input("file","value"), Input("apply","n_clicks"), Input("reload","n_clicks"), Input("weight-mode","value"),
-                  State("dataset","data"), State("k","value"), State("resolution","value"),
-                  *[State(f"weight-{i}","value") for i in range(len(FIELDS))], prevent_initial_call=True)
-    def update(selected, _apply, _reload, mode, previous, k, resolution, *values):
+                  Input("file","value"), Input("reload","n_clicks"), prevent_initial_call=True)
+    def update(selected, _reload):
         try:
             available = choices()
             if selected not in available:
                 raise ValueError("The selected CSV is unavailable.")
-            if ctx.triggered_id == "apply":
-                if mode == "manual" and any(v is None or not math.isfinite(v) or v < 0 for v in values):
-                    raise ValueError("Enter a finite, nonnegative weight for every field.")
-                if k is None or not math.isfinite(k) or k < 1 or k != int(k) or resolution is None or not .1 <= resolution <= 5:
-                    raise ValueError("Use a positive whole neighbor count and a resolution between 0.1 and 5.")
-                weights = dict(zip(FIELDS, values))
-            else:
-                weights, k, resolution = previous["weights"], previous["k"], previous["resolution"]
-            data = snapshot(available[selected], None if mode == "auto" else weights, int(k), float(resolution))
+            data = snapshot(available[selected])
         except (ValueError, OSError) as exc:
-            return (no_update,) * 4 + (f"Could not load settings or dataset. {exc}",) + (no_update,) * (2 + len(FIELDS))
-        message = "" if data["scored"] else "No scored reels. Enable a text field with recorded data."
-        return (data, data["elements"], stats(data), data["file"], message, comparison(data), tuning_status(data),
-                *[data["weights"][f] for f in FIELDS])
+            return (no_update,) * 4 + (f"Could not load dataset. {exc}",)
+        message = "" if data["counts"] else "No topic label appears on two reels yet."
+        return data, data["elements"], stats(data), data["file"], message
 
-    @app.callback(*[Output(f"weight-{i}", "disabled") for i in range(len(FIELDS))], Input("weight-mode", "value"))
-    def lock_weights(mode):
-        return [mode == "auto"] * len(FIELDS)
+    @app.callback(Output("legend", "children"), Input("dataset", "data"), prevent_initial_call=True)
+    def legend(data):
+        return group_buttons(data)
+
+    group_buttons_id = {"type": "group-button", "group": ALL}
 
     @app.callback(Output("focus","data"), Input("network","tapNode"), Input("network","tapEdge"),
-                  Input("close","n_clicks"), Input("dataset","data"), prevent_initial_call=True)
-    def select(node, edge, _close, data):
+                  Input("close","n_clicks"), Input("dataset","data"), Input(group_buttons_id, "n_clicks"),
+                  State("focus", "data"), prevent_initial_call=True)
+    def select(node, edge, _close, data, clicks, previous):
+        if isinstance(ctx.triggered_id, dict):
+            if not any(clicks):
+                return no_update
+            group = ctx.triggered_id["group"]
+            if group in data["palette"] and (previous or {}).get("group") != group:
+                return {"run": data["run"], "group": group}
+            return None
         prop = next(iter(ctx.triggered_prop_ids), "")
         if prop in {"network.tapNode", "network.tapEdge"}:
             item = (node if prop == "network.tapNode" else edge) or {}
@@ -376,40 +258,45 @@ def create_app(path=None):
         Output("step", "value"), Output("step", "max"), Output("step", "disabled"),
         Output("clock", "disabled"), Output("play", "children"), Output("play", "disabled"),
         Output("step-label", "children"),
-        Input("paths", "value"), Input("dataset", "data"), Input("play", "n_clicks"),
+        Input("dataset", "data"), Input("play", "n_clicks"),
         Input("clock", "n_intervals"), Input("step", "value"), State("clock", "disabled"))
 
     app.clientside_callback(
         ClientsideFunction(namespace="scrolls", function_name="draw"),
-        Output("network", "stylesheet"), Input("base-style", "data"), Input("paths", "value"),
+        Output("network", "stylesheet"), Input("base-style", "data"),
         Input("step", "value"), State("dataset", "data"))
 
+    app.clientside_callback(
+        ClientsideFunction(namespace="scrolls", function_name="topicWindow"),
+        Output("topic-window", "children"), Input("step", "value"), Input("focus", "data"),
+        Input("dataset", "data"))
+
     @app.callback(Output("base-style","data"), Output("inspect","children"), Output("drawer","hidden"),
-                  Output("legend","children"), Output("size-note","children"),
-                  Input("dataset","data"), Input("size","value"), Input("focus","data"), Input("paths","value"))
-    def display(data, mode, focus, visible):
+                  Output(group_buttons_id, "aria-pressed"), Output("size-note","children"),
+                  Input("dataset","data"), Input("size","value"), Input("focus","data"), State(group_buttons_id, "id"))
+    def display(data, mode, focus, buttons):
         if (focus or {}).get("run") != data["run"]:
             focus = None
         content = []
-        if focus and focus.get("scroll"):
-            if focus["scroll"] in visible:
-                content = [html.H2(SCROLLS[focus["scroll"]][0]),
-                           html.P(f"{focus['source']} → {focus['target']}")]
-            else:
-                focus = None
-        elif focus and "source" in focus:
+        if focus and "source" in focus:
             content = [html.H2(f"#{focus['source']} and #{focus['target']}"),
-                       html.P(f"Cosine distance · {focus['distance']:.6f}")]
-        elif focus:
-            content = inspector(focus["id"], data, focus["cluster"])
-        palette = colors(data["counts"])
-        legend = [html.Span([html.I(style={"backgroundColor": c}), group_label(label, data)])
-                  for label, c in palette.items()]
-        note = "Scroll to zoom · Drag to pan · Select a reel"
+                       html.P("Shared labels · " + ", ".join(focus["topics"]))]
+            panels = []
+            for rid in (focus["source"], focus["target"]):
+                row = data["rows"][rid]
+                entries = [html.Div([html.Dt(field), html.Dd(row[field])])
+                           for field in (AI, "Caption", "Human summary") if row.get(field, "").strip()]
+                panels.append(html.Section([html.H3(f"Reel #{rid}"), html.Dl(entries)]))
+            content.append(html.Div(panels, className="edge-comparison"))
+        elif focus and "id" in focus:
+            content = inspector(focus["id"], data, focus["primary_topic"])
+        selected_group = (focus or {}).get("group")
+        pressed = ["true" if b["group"] == selected_group else "false" for b in buttons]
+        note = "Scroll the page · Ctrl or ⌘ + scroll to zoom · Drag to pan"
         if mode != "uniform":
             note = ("Zero or missing counts use the default node size." if data["engagement"]
                     else "No engagement counts recorded. Showing uniform nodes.")
-        return stylesheet(data, mode, focus if focus and "source" not in focus else None, visible), content, not bool(focus), legend, note
+        return stylesheet(data, mode, focus if focus and "source" not in focus else None), content, not bool(content), pressed, note
     return app
 
 

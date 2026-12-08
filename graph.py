@@ -1,98 +1,134 @@
-"""Build a display network from the full pairwise distance matrix."""
-import hashlib
+"""Build the network of shared reel labels and place its topic clusters."""
+import colorsys
+from collections import defaultdict
+from itertools import combinations
 import math
 
 import networkx as nx
 import numpy as np
-from sklearn.manifold import TSNE
+from scipy.cluster.hierarchy import fcluster, linkage
 
-from embeddings import combine
+from reels import HUMAN, human_labels
 
-TOPIC_NEIGHBORS = 5
 SEED = 19
 NODE_GAP = 22
-PALETTE = ["#ff6074", "#87c9ff", "#64db75", "#f1cf55", "#d879df", "#65d7c3",
-           "#efa75f", "#ac94e8", "#aed56b", "#ed93ac", "#70a4d7"]
+CLUSTER_GAP = 115
+COLOR_FAMILY_MIN_SIMILARITY = 0.30
 
 
-def topic_positions(distances):
-    """Project the original semantic distances without feeding in the group labels."""
-    size = len(distances)
-    if size <= 2:
-        return np.array([[-30., 0.], [30., 0.]])[:size]
-    projection = TSNE(metric="precomputed", init="random", random_state=SEED,
-                      perplexity=min(20, size / 3, size - 1), learning_rate="auto",
-                      method="exact" if size < 200 else "barnes_hut")
-    points = projection.fit_transform(distances.copy()).astype(float)
-    points -= points.mean(axis=0)
-    scale = max(220, 85 * math.sqrt(size))
-    return points * scale / max(np.abs(points).max(), 1e-9)
-
-
-def spaced_positions(ids, points, diameters):
+def spaced_positions(ids, points, diameters, gap=NODE_GAP):
     """Keep projected positions where possible; move crowded nodes to nearby free space."""
     golden_angle = math.pi * (3 - math.sqrt(5))
     positions = {}
     for rid, (anchor_x, anchor_y) in zip(ids, points):
         x, y = anchor_x, anchor_y
         attempt = 0
-        while any(math.hypot(x - px, y - py) < (diameters[rid] + diameters[other]) / 2 + NODE_GAP
+        while any(math.hypot(x - px, y - py) < (diameters[rid] + diameters[other]) / 2 + gap
                   for other, (px, py) in positions.items()):
             attempt += 1
-            radius = NODE_GAP * math.sqrt(attempt)
+            radius = gap * math.sqrt(attempt)
             x = anchor_x + radius * math.cos(attempt * golden_angle)
             y = anchor_y + radius * math.sin(attempt * golden_angle)
         positions[rid] = (x, y)
     return positions
 
 
-def build_graph(reels, vectors, weights, k, resolution, diameters):
-    ids, distances, active = combine(reels, vectors, weights)
-    # Weight reciprocal choices more strongly than one-way neighbor relationships.
-    topic_network = nx.Graph()
-    topic_network.add_nodes_from(range(len(ids)))
+def cluster_positions(ids, primary, network, diameters):
+    """Pack topic regions around the ForceAtlas2 group centers with clearance for every node."""
+    if not ids:
+        return {}
+    if network.number_of_edges():
+        # LinLog evaluates log1p(d) / d on the zero diagonal before discarding self-forces.
+        with np.errstate(invalid="ignore", divide="ignore"):
+            points = nx.forceatlas2_layout(network, weight="weight", linlog=True, seed=SEED)
+    else:
+        points = nx.circular_layout(network)
+    projected = nx.rescale_layout(np.array([points[i] for i in range(len(ids))], dtype=float),
+                                  scale=max(220, 85 * math.sqrt(len(ids))))
+    regions = defaultdict(list)
+    for i, term in enumerate(primary):
+        # A reel without a recurring label occupies an independent neutral spot.
+        regions[term if term is not None else i].append(i)
+    anchors, widths, offsets = {}, {}, {}
+    for region, indices in regions.items():
+        center = projected[indices].mean(axis=0)
+        anchors[region] = center
+        local = projected[indices] - center
+        names = [ids[i] for i in indices]
+        max_radius = max(diameters[rid] for rid in names) * math.sqrt(len(names)) / 2
+        extent = np.linalg.norm(local, axis=1).max()
+        local *= min(1, max_radius / max(extent, 1))
+        packed = spaced_positions(names, local, diameters)
+        # Recenter after collision correction so the envelope fits the actual cloud.
+        midpoint = np.mean(list(packed.values()), axis=0)
+        offsets[region] = {rid: np.asarray(point) - midpoint for rid, point in packed.items()}
+        widths[region] = 2 * max(np.linalg.norm(point) + diameters[rid] / 2
+                                 for rid, point in offsets[region].items())
+    order = sorted(regions, key=widths.get, reverse=True)
+    centers = spaced_positions(order, [anchors[g] for g in order], widths, gap=CLUSTER_GAP)
+    return {rid: centers[g] + point for g in regions for rid, point in offsets[g].items()}
+
+
+def build_graph(reels, diameters):
+    ids = list(reels)
+    labels = [human_labels(row.get(HUMAN, "")) for row in reels.values()]
+    candidates = defaultdict(list)
+    for i, terms in enumerate(labels):
+        for term in terms:
+            candidates[term].append(i)
+    members = {term: indices for term, indices in sorted(candidates.items(),
+               key=lambda item: (-len(item[1]), item[0])) if len(indices) >= 2}
+    palette = colors(members)
+    classes = {term: f"topic-{i}" for i, term in enumerate(members)}
+    edges = defaultdict(list)
+    for term, indices in members.items():
+        for pair in combinations(indices, 2):
+            edges[pair].append(term)
     network = nx.Graph()
-    neighbors = {}
-    for i, rid in enumerate(ids):
-        ranked = [int(j) for j in np.argsort(distances[i], kind="stable") if j != i]
-        neighbors[rid] = [[ids[j], float(distances[i, j])] for j in ranked]
-        for rank, j in enumerate(ranked[:TOPIC_NEIGHBORS], start=1):
-            affinity = topic_network.get_edge_data(i, j, {}).get("weight", 0)
-            topic_network.add_edge(i, j, weight=affinity + 1 / rank)
-        for j in ranked[:k]:
-            network.add_edge(rid, ids[j], distance=float(distances[i, j]))
-    groups = nx.community.louvain_communities(topic_network, resolution=resolution, seed=SEED) if ids else []
-    groups = sorted(groups, key=lambda group: (-len(group), min(group)))
-    clusters = {ids[i]: f"Group {number}" for number, group in enumerate(groups, start=1) for i in group}
-    positions = spaced_positions(ids, topic_positions(distances), diameters)
+    network.add_nodes_from(range(len(ids)))
+    network.add_weighted_edges_from((i, j, len(terms)) for (i, j), terms in edges.items())
+    topics = {rid: [term for term in terms if term in members] for rid, terms in zip(ids, labels)}
+    primary = [terms[0] if terms else None for terms in topics.values()]
+    positions = cluster_positions(ids, primary, network, diameters)
     elements = []
-    missing = [rid for rid in reels if rid not in positions]
-    columns = max(4, math.ceil(math.sqrt(len(missing) * 2)))
-    grid_size = max((diameters[rid] for rid in missing), default=0)
-    pitch = grid_size + NODE_GAP
-    bottom = max((y + diameters[rid] / 2 for rid, (_, y) in positions.items()), default=0)
-    bottom += grid_size / 2 + NODE_GAP * 2
-    for i, rid in enumerate(missing):
-        positions[rid] = ((i % columns - (columns - 1) / 2) * pitch, bottom + (i // columns) * pitch)
-    for rid, row in reels.items():
+    for i, rid in enumerate(ids):
         x, y = positions[rid]
-        elements.append({"data": {"id": rid, "label": rid,
-                                  "cluster": clusters.get(rid, "Unscored"), "scored": rid in clusters},
+        terms = topics[rid]
+        elements.append({"data": {"id": rid, "label": rid, "topics": terms,
+                                  "primary_topic": primary[i], "color": palette.get(primary[i], "#566676")},
+                         "classes": " ".join(classes[t] for t in terms),
                          "position": {"x": float(x), "y": float(y)}})
-    for a, b, attrs in network.edges(data=True):
-        elements.append({"data": {"id": f"edge-{a}-{b}", "source": a, "target": b,
-                                  "distance": attrs["distance"]}})
-    return elements, neighbors, active
+    for (i, j), shared in sorted(edges.items()):
+        terms = sorted(shared)
+        start, end = palette[primary[i]], palette[primary[j]]
+        # A lighter midpoint keeps the gradient visible even within a single-color cluster.
+        mid = tuple(bytes.fromhex(palette[terms[0]][1:]))
+        highlight = "#" + "".join(f"{round(c + (255 - c) * .55):02x}" for c in mid)
+        edge = {"id": f"edge-{ids[i]}-{ids[j]}", "source": ids[i], "target": ids[j],
+                "topics": terms, "gradient": f"{start} {highlight} {end}"}
+        elements.append({"data": edge, "classes": " ".join(classes[t] for t in terms)})
+    return elements, topics, {term: len(idx) for term, idx in members.items()}, palette, classes
 
 
-def colors(values):
-    neutral = {"Unscored": "#566676", "Unclustered": "#99a6b7"}
-    groups = sorted(set(values), key=lambda g: (0, int(g[6:])) if g.startswith("Group ") and g[6:].isdigit() else (1, g))
-    palette = {}
-    for index, group in enumerate(g for g in groups if g not in neutral):
-        if index < len(PALETTE):
-            palette[group] = PALETTE[index]
-        else:
-            hue = int(hashlib.sha1(group.encode()).hexdigest()[:6], 16) % 360
-            palette[group] = f"hsl({hue}, 64%, 68%)"
-    return {g: neutral.get(g) or palette[g] for g in groups}
+def colors(members):
+    """Give topics with overlapping memberships related shades using Jaccard similarity."""
+    groups = list(members)
+    families = [groups] if groups else []
+    if len(groups) > 1:
+        labels = [set(indices) for indices in members.values()]
+        distances = [1 - len(a & b) / len(a | b) for a, b in combinations(labels, 2)]
+        tree = linkage(distances, method="complete")
+        labels = fcluster(tree, t=1 - COLOR_FAMILY_MIN_SIMILARITY, criterion="distance")
+        members = {}
+        for group, label in zip(groups, labels):
+            members.setdefault(label, []).append(group)
+        families = list(members.values())
+
+    assigned = {}
+    for i, family in enumerate(families):
+        hue = (.98 + i * .61803398875) % 1
+        for j, group in enumerate(family):
+            lightness = .67 if len(family) == 1 else .52 + .28 * j / (len(family) - 1)
+            rgb = colorsys.hls_to_rgb(hue, lightness, .76)
+            assigned[group] = "#" + "".join(f"{round(c * 255):02x}" for c in rgb)
+    return {group: assigned[group] for group in groups}

@@ -11,6 +11,16 @@ STATE = ROOT / ".instagraph"
 
 
 METRICS = ("Likes", "Comments", "Reposts", "Shares", "Saves")
+HUMAN = "Human summary"
+AI = "Meta AI summary (About this reel)"
+
+
+def human_labels(summary):
+    """Keep distinct comma-separated labels in the researcher's order."""
+    terms = (" ".join(part.casefold().split()) for part in summary.split(","))
+    return tuple(dict.fromkeys(term for term in terms if term))
+
+
 COUNT = re.compile(r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\d+,\d{1,2})\s*([km]?)", re.I)
 
 
@@ -58,13 +68,13 @@ def load_reels(path):
     for row in reader:
         if None in row:
             raise ValueError(f"Extra CSV fields near line {reader.line_num}.")
-        if not any((v or "").strip() for v in row.values()):
+        if not any((v or "").strip() for k, v in row.items() if k != "Reel #"):
             continue
         rid = (row["Reel #"] or "").strip()
-        if not rid.isascii() or not rid.isdecimal() or int(rid) < 1:
+        if not rid.isascii() or not rid.isdecimal():
             raise ValueError(f"Missing or invalid Reel # near line {reader.line_num}.")
         rid = str(int(rid))
         if rid in reels:
             raise ValueError(f"Duplicate Reel # {rid} near line {reader.line_num}.")
-        reels[rid] = {k: v or "" for k, v in row.items() if k != "Tag"}
+        reels[rid] = {key: value or "" for key, value in row.items()}
     return reels, hashlib.sha256(raw).hexdigest()
