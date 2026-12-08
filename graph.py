@@ -3,6 +3,7 @@ import colorsys
 from collections import defaultdict
 from itertools import combinations
 import math
+import textwrap
 
 import networkx as nx
 import numpy as np
@@ -33,10 +34,10 @@ def spaced_positions(ids, points, diameters, gap=NODE_GAP):
     return positions
 
 
-def cluster_positions(ids, primary, network, diameters):
+def cluster_positions(ids, primary, network, diameters, isolated_titles):
     """Pack topic regions around the ForceAtlas2 group centers with clearance for every node."""
     if not ids:
-        return {}
+        return {}, {}
     if network.number_of_edges():
         # LinLog evaluates log1p(d) / d on the zero diagonal before discarding self-forces.
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -50,6 +51,7 @@ def cluster_positions(ids, primary, network, diameters):
         # A reel without a recurring label occupies an independent neutral spot.
         regions[term if term is not None else i].append(i)
     anchors, widths, offsets = {}, {}, {}
+    headings = {}
     for region, indices in regions.items():
         center = projected[indices].mean(axis=0)
         anchors[region] = center
@@ -61,12 +63,33 @@ def cluster_positions(ids, primary, network, diameters):
         packed = spaced_positions(names, local, diameters)
         # Recenter after collision correction so the envelope fits the actual cloud.
         midpoint = np.mean(list(packed.values()), axis=0)
+        radius_heading = 0
+        caption = region if isinstance(region, str) else isolated_titles.get(region)
+        if caption:
+            # Include the caption in the packed region so neighboring titles and reels stay clear.
+            size = min(78, 54 + 4 * math.sqrt(len(indices)))
+            lines = textwrap.wrap(caption, width=16)
+            half_height = size * .65 * len(lines)
+            half_width = size * .42 * max(map(len, lines))
+            top = min(y - diameters[rid] / 2 for rid, (_, y) in packed.items()) - 16
+            heading_y = top - half_height
+            bottom = max(y + diameters[rid] / 2 for rid, (_, y) in packed.items())
+            midpoint[1] = (top - 2 * half_height + bottom) / 2
+            dy = heading_y - midpoint[1]
+            radius_heading = math.hypot(half_width, abs(dy) + half_height)
+            headings[region] = {"label": "\n".join(lines), "font_size": size,
+                                "first_reel": names[0], "dy": dy}
         offsets[region] = {rid: np.asarray(point) - midpoint for rid, point in packed.items()}
-        widths[region] = 2 * max(np.linalg.norm(point) + diameters[rid] / 2
-                                 for rid, point in offsets[region].items())
+        node_radius = max(np.linalg.norm(point) + diameters[rid] / 2
+                          for rid, point in offsets[region].items())
+        widths[region] = 2 * max(radius_heading, node_radius)
     order = sorted(regions, key=widths.get, reverse=True)
     centers = spaced_positions(order, [anchors[g] for g in order], widths, gap=CLUSTER_GAP)
-    return {rid: centers[g] + point for g in regions for rid, point in offsets[g].items()}
+    positions = {rid: centers[g] + point for g in regions for rid, point in offsets[g].items()}
+    for term, heading in headings.items():
+        x, y = centers[term]
+        heading["position"] = {"x": float(x), "y": float(y + heading.pop("dy"))}
+    return positions, headings
 
 
 def build_graph(reels, diameters):
@@ -89,14 +112,16 @@ def build_graph(reels, diameters):
     network.add_weighted_edges_from((i, j, len(terms)) for (i, j), terms in edges.items())
     topics = {rid: [term for term in terms if term in members] for rid, terms in zip(ids, labels)}
     primary = [terms[0] if terms else None for terms in topics.values()]
-    positions = cluster_positions(ids, primary, network, diameters)
+    isolated_titles = {i: reels[rid][HUMAN].strip() for i, rid in enumerate(ids)
+                       if primary[i] is None and labels[i]}
+    positions, headings = cluster_positions(ids, primary, network, diameters, isolated_titles)
     elements = []
     for i, rid in enumerate(ids):
         x, y = positions[rid]
         terms = topics[rid]
         elements.append({"data": {"id": rid, "label": rid, "topics": terms,
                                   "primary_topic": primary[i], "color": palette.get(primary[i], "#566676")},
-                         "classes": " ".join(classes[t] for t in terms),
+                         "classes": "reel " + " ".join(classes[t] for t in terms),
                          "position": {"x": float(x), "y": float(y)}})
     for (i, j), shared in sorted(edges.items()):
         terms = sorted(shared)
@@ -107,6 +132,13 @@ def build_graph(reels, diameters):
         edge = {"id": f"edge-{ids[i]}-{ids[j]}", "source": ids[i], "target": ids[j],
                 "topics": terms, "gradient": f"{start} {highlight} {end}"}
         elements.append({"data": edge, "classes": " ".join(classes[t] for t in terms)})
+    for region, heading in headings.items():
+        title_class = classes.get(region, f"solo-{heading['first_reel']}")
+        elements.append({"data": {"id": "title-" + title_class, "label": heading["label"],
+                                  "color": palette.get(region, "#c4cbd1"), "font_size": heading["font_size"],
+                                  "first_reel": heading["first_reel"]},
+                         "classes": "map-title " + title_class, "position": heading["position"],
+                         "selectable": False, "grabbable": False})
     return elements, topics, {term: len(idx) for term, idx in members.items()}, palette, classes
 
 

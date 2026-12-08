@@ -9,10 +9,14 @@ import dash_cytoscape as cyto
 from dash import ALL, ClientsideFunction, Dash, Input, Output, State, ctx, dcc, html, no_update
 
 from graph import build_graph
-from reels import AI, METRICS, dataset_label, datasets, default_csv, load_reels, parse_count
+from reels import AI, METRICS, dataset_label, datasets, default_csv, human_labels, load_reels, parse_count
 from research import save_run
 
 PAGE_TITLE = "Instagram Reels Graph Visualization"
+# This is a reported interaction in this observation session, independent of public engagement counts.
+SESSION_FILE = "reels_data - llama893 - Run template.csv"
+ENGAGED_REEL = "70"
+ENGAGEMENT_NOTE = "First dark-humor reel. Only engagement in this session (liked and shared)."
 DEFAULT_SIZE_MODE = "max-log"
 DEFAULT_NODE_DIAMETER = 44
 MAX_NODE_DIAMETER = DEFAULT_NODE_DIAMETER * (57 / 18)
@@ -29,7 +33,8 @@ def snapshot(path):
     records, digest = load_reels(path)
     order = sorted(records, key=int)
     rows = {rid: records[rid] for rid in order}
-    sources = {dataset_label(path): digest}
+    filename = dataset_label(path)
+    sources = {filename: digest}
     steps = {rid: i for i, rid in enumerate(order, 1)}
     engagement = {}
     for rid, row in rows.items():
@@ -45,12 +50,20 @@ def snapshot(path):
     for element in elements:
         item = element["data"]
         item["run"] = run
-        item["step"] = (steps[item["id"]] if "position" in element else
+        item["step"] = (steps[item.get("first_reel", item["id"])] if "position" in element else
                         max(steps[item["source"]], steps[item["target"]]))
-    return {"file": dataset_label(path), "rows": rows, "similarity_links": len(elements) - len(rows),
+    event = None
+    if filename == SESSION_FILE and ENGAGED_REEL in steps:
+        event = {"id": ENGAGED_REEL, "step": steps[ENGAGED_REEL], "note": ENGAGEMENT_NOTE}
+    return {"file": filename, "playback_event": event, "rows": rows, "similarity_links": sum("source" in e["data"] for e in elements),
             "order": order, "topics": topics, "topic_classes": classes, "palette": palette,
             "elements": elements, "counts": counts, "engagement": engagement,
             "run": run}
+
+
+def event_marks(data):
+    event = data["playback_event"]
+    return {event["step"]: f"#{event['id']}"} if event else {}
 
 
 def sizes(data, mode):
@@ -88,6 +101,8 @@ def stylesheet(data, mode, focus):
         styles.append({"selector": "edge", "style": {"opacity": 0.06}})
     for rid, diameter in sizes(data, mode).items():
         props = {"width": diameter, "height": diameter, "font-size": max(16, diameter * .38)}
+        if rid == (data["playback_event"] or {}).get("id"):
+            props.update({"border-style": "double", "border-width": 8})
         if selected and rid != selected:
             props.update({"opacity": 1 if rid in adjacent else 0.22})
         if rid == selected or rid in adjacent:
@@ -106,6 +121,11 @@ def stylesheet(data, mode, focus):
             {"selector": "edge", "style": {"opacity": .035}},
             {"selector": f"edge.{topic_class}", "style": {"opacity": .85, "width": 8}},
         ])
+    styles.append({"selector": "node.map-title", "style": {
+        "width": 1, "height": 1, "background-opacity": 0, "border-width": 0, "underlay-opacity": 0,
+        "color": "data(color)", "font-size": "data(font_size)", "text-wrap": "wrap",
+        "text-max-width": 1500, "text-outline-width": 5, "events": "no", "text-events": "no",
+        "z-index": 10}})
     return styles
 
 
@@ -116,11 +136,29 @@ def stats(data):
     return [html.Div([html.Strong(n), html.Span(label)]) for n, label in counts]
 
 
-def group_buttons(data):
-    return [html.Button([html.I(), f"{group} · {data['counts'][group]}"],
-                        id={"type": "group-button", "group": group}, n_clicks=0,
-                        style={"--group-color": color}, **{"aria-pressed": "false"})
-            for group, color in data["palette"].items()]
+def memberships(rid, data, primary_topic):
+    total = len(data["order"])
+    cards = []
+    for topic in data["topics"][rid]:
+        others = [other for other in data["order"] if other != rid and topic in data["topics"][other]]
+        count = len(others) + 1
+        cards.append(html.Div([
+            html.Div([html.Span(topic, className="topic-name"),
+                      html.Button("Highlight", id={"type": "group-button", "group": topic},
+                                  title=f"Highlight {topic} on the graph", n_clicks=0,
+                                  **{"aria-label": f"Highlight {topic}", "aria-pressed": "false"})],
+                     className="topic-heading"),
+            html.P(f"{'Map color · ' if topic == primary_topic else ''}{count} of {total} reels ({count / total:.0%})"),
+            html.Details([html.Summary(f"Connected reels ({len(others)})"),
+                          html.P(", ".join(f"#{other}" for other in others))])
+        ], className="topic-card", style={"--group-color": data["palette"][topic]}))
+    singletons = [label for label in human_labels(data["rows"][rid].get("Human summary", ""))
+                  if label not in data["counts"]]
+    if singletons:
+        cards.append(html.P("Only on this reel · " + ", ".join(singletons)))
+    if not cards:
+        cards.append(html.P("No topic labels recorded for this reel."))
+    return html.Section([html.H3("Topic memberships"), *cards], id="memberships", tabIndex=-1)
 
 
 def inspector(rid, data, primary_topic):
@@ -135,24 +173,22 @@ def inspector(rid, data, primary_topic):
     except ValueError:
         linkable = False
     url_display = html.A(raw, href=url, target="_blank", rel="noopener noreferrer") if linkable else raw
-    details = [html.H2(f"Reel #{rid}")]
+    details = []
     if linkable and parts.hostname.lower() in {"instagram.com", "www.instagram.com"}:
         match = re.fullmatch(r"/(reel|p)/([a-zA-Z0-9_-]+)/?", parts.path)
         if match:
             embed_url = f"https://www.instagram.com/{match[1]}/{match[2]}/embed/"
             details.append(html.Iframe(src=embed_url, title=f"Instagram reel {rid}",
-                                       style={"width": "100%", "height": "480px", "border": 0}))
+                                       className="reel-player", allow="fullscreen"))
+    event = data["playback_event"]
+    if event and rid == event["id"]:
+        details.append(html.P(event["note"], className="research-note"))
     preferred = ("Reel URL", "Caption", "Likes", "Comments", "Shares", AI, "Human summary")
     fields = dict.fromkeys((*preferred, *row))
     entries = [(field, url_display if field == "Reel URL" else row[field])
                for field in fields if field != "Reel #" and row.get(field, "").strip()]
     details.append(html.Dl([html.Div([html.Dt(field), html.Dd(value)]) for field, value in entries]))
-    details.append(html.H3("Topic memberships"))
-    if primary_topic:
-        details.append(html.P(f"Map color and position · {primary_topic}"))
-    terms = data["topics"][rid]
-    details.append(html.P(" · ".join(f"{term} ({data['counts'][term]} reels)" for term in terms)
-                          or "No recurring topic labels."))
+    details.append(memberships(rid, data, primary_topic))
     return details
 
 
@@ -184,7 +220,7 @@ def create_app(path=None):
     def layout():
         options = [{"label": dataset_label(p), "value": key} for key, p in choices().items()]
         return html.Main([
-            dcc.Store(id="dataset", data=initial), dcc.Store(id="focus"),
+            dcc.Store(id="dataset", data=initial), dcc.Store(id="focus"), dcc.Store(id="topic-focus"),
             dcc.Store(id="base-style"), dcc.Interval(id="clock", interval=450, disabled=True),
             html.Div([html.Header(html.H1(PAGE_TITLE)),
                       html.Div([html.Div([html.Label("Dataset", htmlFor="file"),
@@ -196,8 +232,10 @@ def create_app(path=None):
                 html.H2("Reel playback"),
                 html.Button("Play", id="play", disabled=True),
                 html.Div(dcc.Slider(id="step", min=0, max=max(1, len(initial["order"])), value=0, step=1,
-                                    marks=None, disabled=True, updatemode="drag"), className="playback-slider"),
-                html.Span(id="step-label"), html.Span(id="topic-window"),
+                                    marks=event_marks(initial), disabled=True, updatemode="drag"), className="playback-slider"),
+                html.Div([html.Span(id="step-label"), html.Small(id="event-note", role="status")],
+                         className="playback-status"), html.Span(id="topic-window"),
+                html.Button("Clear highlight", id="clear-topic", hidden=True),
             ], className="playback-toolbar"),
             html.Section([
                 html.Div([html.H2("Shared topics"), html.Span(id="current-file", children=initial["file"]),
@@ -206,16 +244,17 @@ def create_app(path=None):
                 cyto.Cytoscape(id="network", elements=initial["elements"], stylesheet=stylesheet(initial, DEFAULT_SIZE_MODE, None) + [{"selector": "[step]", "style": {"visibility": "hidden"}}],
                                autolock=True, autoungrabify=True, layout={"name": "preset", "fit": True, "padding": 36}, minZoom=.08, maxZoom=10,
                                responsive=True, style={"width": "100%", "height": "100%"}),
-                html.Div([html.Div(group_buttons(initial), id="legend", className="legend",
-                                   role="group", **{"aria-label": "Highlight a topic group"}), html.Small(id="size-note")], className="map-key"),
-                html.Aside([html.Button("Close", id="close", className="close"),
-                            html.Div(id="inspect")], id="drawer", hidden=True, **{"aria-label":"Reel inspector"}),
             ], className="map"),
+            html.Aside([html.Div([html.H2(id="drawer-title"),
+                                  html.A("Topics", id="jump-topics", href="#memberships"),
+                                  html.Button("Close", id="close")], className="drawer-heading"),
+                        html.Div(id="inspect")], id="drawer", hidden=True,
+                       **{"aria-labelledby": "drawer-title"}),
         ])
     app.layout = layout
 
     @app.callback(Output("dataset","data"), Output("network","elements"), Output("stats","children"),
-                  Output("current-file","children"), Output("error","children"),
+                  Output("current-file","children"), Output("error","children"), Output("step","marks"),
                   Input("file","value"), Input("reload","n_clicks"), prevent_initial_call=True)
     def update(selected, _reload):
         try:
@@ -224,40 +263,46 @@ def create_app(path=None):
                 raise ValueError("The selected CSV is unavailable.")
             data = snapshot(available[selected])
         except (ValueError, OSError) as exc:
-            return (no_update,) * 4 + (f"Could not load dataset. {exc}",)
+            return (no_update,) * 4 + (f"Could not load dataset. {exc}", no_update)
         message = "" if data["counts"] else "No topic label appears on two reels yet."
-        return data, data["elements"], stats(data), data["file"], message
-
-    @app.callback(Output("legend", "children"), Input("dataset", "data"), prevent_initial_call=True)
-    def legend(data):
-        return group_buttons(data)
+        return data, data["elements"], stats(data), data["file"], message, event_marks(data)
 
     group_buttons_id = {"type": "group-button", "group": ALL}
 
     @app.callback(Output("focus","data"), Input("network","tapNode"), Input("network","tapEdge"),
-                  Input("close","n_clicks"), Input("dataset","data"), Input(group_buttons_id, "n_clicks"),
-                  State("focus", "data"), prevent_initial_call=True)
-    def select(node, edge, _close, data, clicks, previous):
-        if isinstance(ctx.triggered_id, dict):
-            if not any(clicks):
-                return no_update
-            group = ctx.triggered_id["group"]
-            if group in data["palette"] and (previous or {}).get("group") != group:
-                return {"run": data["run"], "group": group}
-            return None
+                  Input("close","n_clicks"), Input("dataset","data"), prevent_initial_call=True)
+    def select(node, edge, _close, data):
         prop = next(iter(ctx.triggered_prop_ids), "")
         if prop in {"network.tapNode", "network.tapEdge"}:
             item = (node if prop == "network.tapNode" else edge) or {}
             selected = item.get("data", {})
+            if "first_reel" in selected:
+                return no_update
             if selected.get("run") == data["run"]:
                 return selected
         return None
+
+    @app.callback(Output("topic-focus", "data"), Input("focus", "data"), Input(group_buttons_id, "n_clicks"),
+                  Input("clear-topic", "n_clicks"), Input("dataset", "data"), State("topic-focus", "data"), prevent_initial_call=True)
+    def select_topic(focus, clicks, _clear, data, previous):
+        trigger = ctx.triggered_id
+        if trigger in ("clear-topic", "dataset") or (trigger == "focus" and focus):
+            return None
+        # Closing the drawer also removes its dynamic buttons; preserve the map selection.
+        if not isinstance(trigger, dict) or not focus or not any(clicks):
+            return no_update
+        topic = ctx.triggered_id["group"]
+        if topic not in focus.get("topics", []) or "source" in focus:
+            return no_update
+        if previous and previous.get("group") == topic and previous.get("id") == focus["id"]:
+            return None
+        return {"run": focus["run"], "id": focus["id"], "group": topic}
 
     app.clientside_callback(
         ClientsideFunction(namespace="scrolls", function_name="playback"),
         Output("step", "value"), Output("step", "max"), Output("step", "disabled"),
         Output("clock", "disabled"), Output("play", "children"), Output("play", "disabled"),
-        Output("step-label", "children"),
+        Output("step-label", "children"), Output("event-note", "children"),
         Input("dataset", "data"), Input("play", "n_clicks"),
         Input("clock", "n_intervals"), Input("step", "value"), State("clock", "disabled"))
 
@@ -268,19 +313,32 @@ def create_app(path=None):
 
     app.clientside_callback(
         ClientsideFunction(namespace="scrolls", function_name="topicWindow"),
-        Output("topic-window", "children"), Input("step", "value"), Input("focus", "data"),
+        Output("topic-window", "children"), Output("clear-topic", "hidden"), Input("step", "value"), Input("topic-focus", "data"),
         Input("dataset", "data"))
 
-    @app.callback(Output("base-style","data"), Output("inspect","children"), Output("drawer","hidden"),
-                  Output(group_buttons_id, "aria-pressed"), Output("size-note","children"),
-                  Input("dataset","data"), Input("size","value"), Input("focus","data"), State(group_buttons_id, "id"))
-    def display(data, mode, focus, buttons):
+    @app.callback(Output("base-style", "data"), Output(group_buttons_id, "aria-pressed"),
+                  Input("dataset", "data"), Input("size", "value"), Input("focus", "data"),
+                  Input("topic-focus", "data"), Input(group_buttons_id, "id"))
+    def highlight(data, mode, focus, topic, buttons):
+        focus = focus or {}
+        if focus.get("run") != data["run"] or "source" in focus:
+            focus = {}
+        group = None
+        if topic and topic["run"] == data["run"] and (not focus or topic["id"] == focus.get("id")):
+            group = topic["group"]
+        pressed = ["true" if b["group"] == group else "false" for b in buttons]
+        return stylesheet(data, mode, {"group": group} if group else focus), pressed
+
+    @app.callback(Output("inspect","children"), Output("drawer","hidden"),
+                  Output("drawer-title","children"), Output("jump-topics","hidden"),
+                  Input("dataset","data"), Input("focus","data"))
+    def display(data, focus):
         if (focus or {}).get("run") != data["run"]:
-            focus = None
+            return [], True, "", True
         content = []
         if focus and "source" in focus:
-            content = [html.H2(f"#{focus['source']} and #{focus['target']}"),
-                       html.P("Shared labels · " + ", ".join(focus["topics"]))]
+            title = f"#{focus['source']} and #{focus['target']}"
+            content = [html.P("Shared labels · " + ", ".join(focus["topics"]))]
             panels = []
             for rid in (focus["source"], focus["target"]):
                 row = data["rows"][rid]
@@ -288,15 +346,10 @@ def create_app(path=None):
                            for field in (AI, "Caption", "Human summary") if row.get(field, "").strip()]
                 panels.append(html.Section([html.H3(f"Reel #{rid}"), html.Dl(entries)]))
             content.append(html.Div(panels, className="edge-comparison"))
-        elif focus and "id" in focus:
+        else:
+            title = f"Reel #{focus['id']}"
             content = inspector(focus["id"], data, focus["primary_topic"])
-        selected_group = (focus or {}).get("group")
-        pressed = ["true" if b["group"] == selected_group else "false" for b in buttons]
-        note = "Scroll the page · Ctrl or ⌘ + scroll to zoom · Drag to pan"
-        if mode != "uniform":
-            note = ("Zero or missing counts use the default node size." if data["engagement"]
-                    else "No engagement counts recorded. Showing uniform nodes.")
-        return stylesheet(data, mode, focus if focus and "source" not in focus else None), content, not bool(content), pressed, note
+        return html.Div(content, className="drawer-body", key=focus["id"]), False, title, "source" in focus
     return app
 
 

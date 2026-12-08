@@ -21,25 +21,27 @@ window.dash_clientside.scrolls = {
         }
         paused = paused || step >= last;
         const label = step ? `Reel #${data.order[step - 1]} · ${step} of ${last}` : `0 of ${last} reels`;
+        const event = data.playback_event;
+        const note = event && step >= event.step ? `#${event.id} · ${event.note}` : "";
         return [step, Math.max(1, last), !last, paused,
-                last && step === last ? "Replay" : paused ? "Play" : "Pause", !last, label];
+                last && step === last ? "Replay" : paused ? "Play" : "Pause", !last, label, note];
     },
 
     topicWindow(step, focus, data) {
         const topic = focus?.group;
-        if (!topic || focus.run !== data.run) return "";
+        if (!topic || focus.run !== data.run) return ["", true];
         const end = Math.min(step || 0, data.order.length);
         const recent = data.order.slice(Math.max(0, end - 10), end);
-        if (!recent.length) return topic + " · no reels shown";
+        if (!recent.length) return [topic + " · no reels shown", false];
         const count = recent.filter(id => data.topics[id].includes(topic)).length;
-        return topic + " · " + count + " of last " + recent.length;
+        return [topic + " · " + count + " of last " + recent.length, false];
     },
 
     draw(base, step, data) {
         if (!base) return window.dash_clientside.no_update;
         const styles = base.concat({selector: `[step > ${step || 0}]`, style: {visibility: "hidden"}});
         if (step > 0 && step <= data.order.length) {
-            styles.push({selector: `node[step = ${step}]`, style: {
+            styles.push({selector: `node.reel[step = ${step}]`, style: {
                 "border-color": "#ffffff", "border-width": 5, "underlay-color": "data(color)",
                 "underlay-padding": 9, "underlay-opacity": 0.3
             }});
