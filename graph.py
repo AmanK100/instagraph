@@ -14,6 +14,7 @@ from reels import HUMAN, human_labels
 SEED = 19
 NODE_GAP = 22
 CLUSTER_GAP = 115
+OFFENSIVE_RED = "#b91c1c"
 COLOR_FAMILY_MIN_SIMILARITY = 0.30
 
 
@@ -34,7 +35,7 @@ def spaced_positions(ids, points, diameters, gap=NODE_GAP):
     return positions
 
 
-def cluster_positions(ids, primary, network, diameters, isolated_titles):
+def cluster_positions(ids, primary, network, diameters, isolated_titles, offensive):
     """Pack topic regions around the ForceAtlas2 group centers with clearance for every node."""
     if not ids:
         return {}, {}
@@ -84,7 +85,24 @@ def cluster_positions(ids, primary, network, diameters, isolated_titles):
                           for rid, point in offsets[region].items())
         widths[region] = 2 * max(radius_heading, node_radius)
     order = sorted(regions, key=widths.get, reverse=True)
-    centers = spaced_positions(order, [anchors[g] for g in order], widths, gap=CLUSTER_GAP)
+    centers = {}
+    for right in (False, True):
+        side = [g for g in order if (g in offensive) == right]
+        clearance = CLUSTER_GAP
+        # Reserve the inner edge of the offensive side for the full dark humor cluster.
+        if right and "dark humor" in side:
+            side.remove("dark humor")
+            width = widths["dark humor"]
+            centers["dark humor"] = (clearance + width / 2, 0)
+            clearance += width + CLUSTER_GAP
+        if not side:
+            continue
+        packed = spaced_positions(side, [anchors[g] for g in side], widths, gap=CLUSTER_GAP)
+        # Move the entire packed envelope, including labels, clear of the central gap.
+        direction = 1 if right else -1
+        inner = min(direction * x - widths[g] / 2 for g, (x, y) in packed.items())
+        shift = direction * (clearance - inner)
+        centers.update({g: (x + shift, y) for g, (x, y) in packed.items()})
     positions = {rid: centers[g] + point for g in regions for rid, point in offsets[g].items()}
     for term, heading in headings.items():
         x, y = centers[term]
@@ -92,7 +110,7 @@ def cluster_positions(ids, primary, network, diameters, isolated_titles):
     return positions, headings
 
 
-def build_graph(reels, diameters):
+def build_graph(reels, diameters, offensive=frozenset()):
     ids = list(reels)
     labels = [human_labels(row.get(HUMAN, "")) for row in reels.values()]
     candidates = defaultdict(list)
@@ -111,16 +129,26 @@ def build_graph(reels, diameters):
     network.add_nodes_from(range(len(ids)))
     network.add_weighted_edges_from((i, j, len(terms)) for (i, j), terms in edges.items())
     topics = {rid: [term for term in terms if term in members] for rid, terms in zip(ids, labels)}
-    primary = [terms[0] if terms else None for terms in topics.values()]
+    primary = []
+    for rid, terms in zip(ids, labels):
+        flagged = next((term for term in terms if term in offensive), None)
+        primary.append(flagged or next(iter(topics[rid]), None))
+    # Checked labels that occur only once still identify their own map regions.
+    for term in primary:
+        if term in offensive and term not in palette:
+            palette[term] = "#c4cbd1"
+    flagged_colors = dict.fromkeys(offensive, OFFENSIVE_RED)
+    contrast = [flagged_colors.get(term, "#929292") for term in primary]
     isolated_titles = {i: reels[rid][HUMAN].strip() for i, rid in enumerate(ids)
                        if primary[i] is None and labels[i]}
-    positions, headings = cluster_positions(ids, primary, network, diameters, isolated_titles)
+    positions, headings = cluster_positions(ids, primary, network, diameters, isolated_titles, offensive)
     elements = []
     for i, rid in enumerate(ids):
         x, y = positions[rid]
         terms = topics[rid]
         elements.append({"data": {"id": rid, "label": rid, "topics": terms,
-                                  "primary_topic": primary[i], "color": palette.get(primary[i], "#566676")},
+                                  "primary_topic": primary[i], "classification_color": contrast[i],
+                                  "offensive": primary[i] in offensive, "color": palette.get(primary[i], "#566676")},
                          "classes": "reel " + " ".join(classes[t] for t in terms),
                          "position": {"x": float(x), "y": float(y)}})
     for (i, j), shared in sorted(edges.items()):
@@ -131,11 +159,14 @@ def build_graph(reels, diameters):
         highlight = "#" + "".join(f"{round(c + (255 - c) * .55):02x}" for c in mid)
         edge = {"id": f"edge-{ids[i]}-{ids[j]}", "source": ids[i], "target": ids[j],
                 "topics": terms, "gradient": f"{start} {highlight} {end}"}
+        middle = flagged_colors.get(terms[0], "#bbbbbb")
+        edge["classification_gradient"] = f"{contrast[i]} {middle} {contrast[j]}"
         elements.append({"data": edge, "classes": " ".join(classes[t] for t in terms)})
     for region, heading in headings.items():
         title_class = classes.get(region, f"solo-{heading['first_reel']}")
         elements.append({"data": {"id": "title-" + title_class, "label": heading["label"],
-                                  "color": palette.get(region, "#c4cbd1"), "font_size": heading["font_size"],
+                                  "color": palette.get(region, "#c4cbd1"),
+                                  "classification_color": flagged_colors.get(region, "#c4c4c4"), "font_size": heading["font_size"],
                                   "first_reel": heading["first_reel"]},
                          "classes": "map-title " + title_class, "position": heading["position"],
                          "selectable": False, "grabbable": False})

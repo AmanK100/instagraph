@@ -1,0 +1,88 @@
+# Human summary labels
+
+Mark a label with `[x]` to classify every reel carrying it as offensive. Leave other labels unchecked. Save this file and click **Reload data** in Instagraph.
+
+Each checked label can form its own cluster on the right. The first checked label in a reel’s Human summary sets its cluster if several match. Add new labels on their own checklist lines when you extend the CSV.
+
+- [x] 9/11
+- [ ] absurd
+- [ ] animal
+- [ ] animation
+- [ ] anime
+- [ ] art
+- [ ] basketball
+- [ ] ben
+- [ ] boxing
+- [ ] cat
+- [ ] china
+- [ ] christmas
+- [ ] classroom
+- [ ] clothing
+- [ ] college
+- [ ] commentary
+- [ ] compilation
+- [ ] dance
+- [x] dark humor
+- [ ] dashcam
+- [ ] disney
+- [ ] dog
+- [ ] drive-thru
+- [x] drugs
+- [ ] economy
+- [ ] edit
+- [ ] education
+- [ ] epilepsy
+- [x] epstein
+- [ ] fail
+- [ ] family
+- [ ] fashion
+- [ ] food
+- [ ] football
+- [ ] fortnite
+- [ ] funny
+- [ ] gambling
+- [ ] gaming
+- [ ] gta6
+- [ ] gun
+- [ ] gym
+- [ ] hair
+- [ ] holidays
+- [ ] house
+- [ ] interview
+- [x] israel
+- [x] kirk
+- [ ] lgbtq
+- [ ] lipsync
+- [ ] magic
+- [ ] manosphere
+- [ ] marvel
+- [ ] math
+- [ ] meme
+- [ ] minions
+- [ ] motivation
+- [ ] movie
+- [ ] music
+- [ ] news
+- [ ] nostalgia
+- [ ] performative
+- [ ] podcast
+- [ ] pokemon
+- [ ] police
+- [ ] pov
+- [ ] prank
+- [ ] promo
+- [x] racism
+- [ ] relationship
+- [ ] satire
+- [ ] shooter
+- [ ] skit
+- [x] slur
+- [ ] snowboard
+- [ ] sports
+- [ ] spotify
+- [ ] superhero
+- [ ] tech
+- [ ] triple t
+- [ ] tv
+- [ ] work
+- [x] ww2

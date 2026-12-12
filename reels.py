@@ -21,6 +21,17 @@ def human_labels(summary):
     return tuple(dict.fromkeys(term for term in terms if term))
 
 
+def offensive_labels():
+    """Read the editable checklist on each dataset load."""
+    lines = (ROOT / "labels.md").read_text(encoding="utf-8-sig").splitlines()
+    checked = set()
+    for line in lines:
+        match = re.fullmatch(r"\s*[-*]\s+\[[xX]\]\s+(.+)", line)
+        if match:
+            checked.update(human_labels(match[1]))
+    return checked
+
+
 COUNT = re.compile(r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\d+,\d{1,2})\s*([km]?)", re.I)
 
 

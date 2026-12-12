@@ -9,14 +9,13 @@ import dash_cytoscape as cyto
 from dash import ALL, ClientsideFunction, Dash, Input, Output, State, ctx, dcc, html, no_update
 
 from graph import build_graph
-from reels import AI, METRICS, dataset_label, datasets, default_csv, human_labels, load_reels, parse_count
+from reels import AI, METRICS, dataset_label, datasets, default_csv, human_labels, load_reels, offensive_labels, parse_count
 from research import save_run
 
 PAGE_TITLE = "Instagram Reels Graph Visualization"
 # This is a reported interaction in this observation session, independent of public engagement counts.
 SESSION_FILE = "reels_data - llama893 - Run template.csv"
 ENGAGED_REEL = "70"
-ENGAGEMENT_NOTE = "First dark-humor reel. Only engagement in this session (liked and shared)."
 DEFAULT_SIZE_MODE = "max-log"
 DEFAULT_NODE_DIAMETER = 44
 MAX_NODE_DIAMETER = DEFAULT_NODE_DIAMETER * (57 / 18)
@@ -45,25 +44,21 @@ def snapshot(path):
     size_data = {"rows": rows, "engagement": engagement}
     modes = [sizes(size_data, mode) for mode in SIZE_OPTIONS]
     diameters = {rid: max(mode[rid] for mode in modes) for rid in rows}
-    elements, topics, counts, palette, classes = build_graph(rows, diameters)
-    run = save_run(sources)
+    offensive = offensive_labels()
+    elements, topics, counts, palette, classes = build_graph(rows, diameters, offensive)
+    run = save_run(sources, offensive)
     for element in elements:
         item = element["data"]
         item["run"] = run
         item["step"] = (steps[item.get("first_reel", item["id"])] if "position" in element else
                         max(steps[item["source"]], steps[item["target"]]))
-    event = None
-    if filename == SESSION_FILE and ENGAGED_REEL in steps:
-        event = {"id": ENGAGED_REEL, "step": steps[ENGAGED_REEL], "note": ENGAGEMENT_NOTE}
-    return {"file": filename, "playback_event": event, "rows": rows, "similarity_links": sum("source" in e["data"] for e in elements),
+    return {"file": filename, "rows": rows, "similarity_links": sum("source" in e["data"] for e in elements),
             "order": order, "topics": topics, "topic_classes": classes, "palette": palette,
             "elements": elements, "counts": counts, "engagement": engagement,
+            "offensive_labels": sorted(offensive),
+            "offensive_by_id": {e["data"]["id"]: e["data"]["offensive"]
+                                for e in elements if "offensive" in e["data"]},
             "run": run}
-
-
-def event_marks(data):
-    event = data["playback_event"]
-    return {event["step"]: f"#{event['id']}"} if event else {}
 
 
 def sizes(data, mode):
@@ -101,7 +96,7 @@ def stylesheet(data, mode, focus):
         styles.append({"selector": "edge", "style": {"opacity": 0.06}})
     for rid, diameter in sizes(data, mode).items():
         props = {"width": diameter, "height": diameter, "font-size": max(16, diameter * .38)}
-        if rid == (data["playback_event"] or {}).get("id"):
+        if data["file"] == SESSION_FILE and rid == ENGAGED_REEL:
             props.update({"border-style": "double", "border-width": 8})
         if selected and rid != selected:
             props.update({"opacity": 1 if rid in adjacent else 0.22})
@@ -133,12 +128,18 @@ def stats(data):
     total = len(data["rows"])
     counts = [(total, "Reels"), (len(data["counts"]), "Recurring topics"),
               (data["similarity_links"], "Topic links")]
+    if data["offensive_labels"]:
+        counts.append((sum(data["offensive_by_id"].values()), "Offensive reels"))
     return [html.Div([html.Strong(n), html.Span(label)]) for n, label in counts]
 
 
 def memberships(rid, data, primary_topic):
     total = len(data["order"])
     cards = []
+    flagged = [label for label in human_labels(data["rows"][rid].get("Human summary", ""))
+               if label in data["offensive_labels"]]
+    if flagged:
+        cards.append(html.P("Marked offensive · " + ", ".join(flagged)))
     for topic in data["topics"][rid]:
         others = [other for other in data["order"] if other != rid and topic in data["topics"][other]]
         count = len(others) + 1
@@ -148,7 +149,7 @@ def memberships(rid, data, primary_topic):
                                   title=f"Highlight {topic} on the graph", n_clicks=0,
                                   **{"aria-label": f"Highlight {topic}", "aria-pressed": "false"})],
                      className="topic-heading"),
-            html.P(f"{'Map color · ' if topic == primary_topic else ''}{count} of {total} reels ({count / total:.0%})"),
+            html.P(f"{'Map color · ' if topic == primary_topic else ''}{count} of {total} reels"),
             html.Details([html.Summary(f"Connected reels ({len(others)})"),
                           html.P(", ".join(f"#{other}" for other in others))])
         ], className="topic-card", style={"--group-color": data["palette"][topic]}))
@@ -180,9 +181,6 @@ def inspector(rid, data, primary_topic):
             embed_url = f"https://www.instagram.com/{match[1]}/{match[2]}/embed/"
             details.append(html.Iframe(src=embed_url, title=f"Instagram reel {rid}",
                                        className="reel-player", allow="fullscreen"))
-    event = data["playback_event"]
-    if event and rid == event["id"]:
-        details.append(html.P(event["note"], className="research-note"))
     preferred = ("Reel URL", "Caption", "Likes", "Comments", "Shares", AI, "Human summary")
     fields = dict.fromkeys((*preferred, *row))
     entries = [(field, url_display if field == "Reel URL" else row[field])
@@ -204,7 +202,7 @@ def controls():
                                    DEFAULT_SIZE_MODE, "size")], className="size-control")],
                  className="settings-row"),
         html.P("Every pair of reels sharing a Human summary label has a link. "
-               "A reel’s first recurring label sets its map color. Click a link to see all shared labels."),
+               "Check offensive labels in labels.md and reload data. Matching reels appear on the right."),
         html.Div(id="error", role="alert")], className="controls", id="settings")
 
 
@@ -232,18 +230,21 @@ def create_app(path=None):
                 html.H2("Reel playback"),
                 html.Button("Play", id="play", disabled=True),
                 html.Div(dcc.Slider(id="step", min=0, max=max(1, len(initial["order"])), value=0, step=1,
-                                    marks=event_marks(initial), disabled=True, updatemode="drag"), className="playback-slider"),
-                html.Div([html.Span(id="step-label"), html.Small(id="event-note", role="status")],
-                         className="playback-status"), html.Span(id="topic-window"),
+                                    marks={}, disabled=True, updatemode="drag"), className="playback-slider"),
+                html.Span(id="step-label"), html.Span(id="topic-window"),
                 html.Button("Clear highlight", id="clear-topic", hidden=True),
             ], className="playback-toolbar"),
             html.Section([
                 html.Div([html.H2("Shared topics"), html.Span(id="current-file", children=initial["file"]),
+                          dcc.Checklist(id="classification", options=[{"label": "Offensive red / other gray",
+                                        "value": "contrast"}], value=[], className="classification"),
                           html.A("Graph settings", href="#settings")],
                          className="network-heading"),
                 cyto.Cytoscape(id="network", elements=initial["elements"], stylesheet=stylesheet(initial, DEFAULT_SIZE_MODE, None) + [{"selector": "[step]", "style": {"visibility": "hidden"}}],
-                               autolock=True, autoungrabify=True, layout={"name": "preset", "fit": True, "padding": 36}, minZoom=.08, maxZoom=10,
+                               autoungrabify=True, layout={"name": "preset", "fit": True, "padding": 36}, minZoom=.08, maxZoom=10,
                                responsive=True, style={"width": "100%", "height": "100%"}),
+                html.Div([html.Strong(id="recent-count"), html.Div(id="recent-reels")],
+                         id="recent-offensive", hidden=True),
             ], className="map"),
             html.Aside([html.Div([html.H2(id="drawer-title"),
                                   html.A("Topics", id="jump-topics", href="#memberships"),
@@ -254,7 +255,7 @@ def create_app(path=None):
     app.layout = layout
 
     @app.callback(Output("dataset","data"), Output("network","elements"), Output("stats","children"),
-                  Output("current-file","children"), Output("error","children"), Output("step","marks"),
+                  Output("current-file","children"), Output("error","children"),
                   Input("file","value"), Input("reload","n_clicks"), prevent_initial_call=True)
     def update(selected, _reload):
         try:
@@ -263,9 +264,9 @@ def create_app(path=None):
                 raise ValueError("The selected CSV is unavailable.")
             data = snapshot(available[selected])
         except (ValueError, OSError) as exc:
-            return (no_update,) * 4 + (f"Could not load dataset. {exc}", no_update)
+            return (no_update,) * 4 + (f"Could not load dataset. {exc}",)
         message = "" if data["counts"] else "No topic label appears on two reels yet."
-        return data, data["elements"], stats(data), data["file"], message, event_marks(data)
+        return data, data["elements"], stats(data), data["file"], message
 
     group_buttons_id = {"type": "group-button", "group": ALL}
 
@@ -302,14 +303,20 @@ def create_app(path=None):
         ClientsideFunction(namespace="scrolls", function_name="playback"),
         Output("step", "value"), Output("step", "max"), Output("step", "disabled"),
         Output("clock", "disabled"), Output("play", "children"), Output("play", "disabled"),
-        Output("step-label", "children"), Output("event-note", "children"),
+        Output("step-label", "children"),
         Input("dataset", "data"), Input("play", "n_clicks"),
         Input("clock", "n_intervals"), Input("step", "value"), State("clock", "disabled"))
 
     app.clientside_callback(
         ClientsideFunction(namespace="scrolls", function_name="draw"),
         Output("network", "stylesheet"), Input("base-style", "data"),
-        Input("step", "value"), State("dataset", "data"))
+        Input("step", "value"), Input("classification", "value"), State("dataset", "data"))
+
+    app.clientside_callback(
+        ClientsideFunction(namespace="scrolls", function_name="recentReels"),
+        Output("recent-count", "children"), Output("recent-reels", "children"),
+        Output("recent-offensive", "hidden"),
+        Input("step", "value"), Input("dataset", "data"))
 
     app.clientside_callback(
         ClientsideFunction(namespace="scrolls", function_name="topicWindow"),
