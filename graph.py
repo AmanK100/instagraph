@@ -13,23 +13,28 @@ from reels import HUMAN, human_labels
 
 SEED = 19
 NODE_GAP = 22
-CLUSTER_GAP = 115
+CLUSTER_GAP = 75
 OFFENSIVE_RED = "#b91c1c"
 COLOR_FAMILY_MIN_SIMILARITY = 0.30
 
 
-def spaced_positions(ids, points, diameters, gap=NODE_GAP):
+def spaced_positions(ids, points, diameters, gap=NODE_GAP, sides=None):
     """Keep projected positions where possible; move crowded nodes to nearby free space."""
     golden_angle = math.pi * (3 - math.sqrt(5))
     positions = {}
     for rid, (anchor_x, anchor_y) in zip(ids, points):
         x, y = anchor_x, anchor_y
         attempt = 0
-        while any(math.hypot(x - px, y - py) < (diameters[rid] + diameters[other]) / 2 + gap
-                  for other, (px, py) in positions.items()):
+        side = sides.get(rid, 0) if sides else 0
+        # Allow neighboring clusters to wrap around each other across the center line.
+        stretch = 1.5 if side < 0 else 1
+        while side * x < 0 or any(
+            math.hypot(x - px, y - py) < (diameters[rid] + diameters[other]) / 2 + gap
+            for other, (px, py) in positions.items()
+        ):
             attempt += 1
             radius = gap * math.sqrt(attempt)
-            x = anchor_x + radius * math.cos(attempt * golden_angle)
+            x = anchor_x + stretch * radius * math.cos(attempt * golden_angle)
             y = anchor_y + radius * math.sin(attempt * golden_angle)
         positions[rid] = (x, y)
     return positions
@@ -85,24 +90,25 @@ def cluster_positions(ids, primary, network, diameters, isolated_titles, offensi
                           for rid, point in offsets[region].items())
         widths[region] = 2 * max(radius_heading, node_radius)
     order = sorted(regions, key=widths.get, reverse=True)
-    centers = {}
-    for right in (False, True):
-        side = [g for g in order if (g in offensive) == right]
-        clearance = CLUSTER_GAP
-        # Reserve the inner edge of the offensive side for the full dark humor cluster.
-        if right and "dark humor" in side:
-            side.remove("dark humor")
-            width = widths["dark humor"]
-            centers["dark humor"] = (clearance + width / 2, 0)
-            clearance += width + CLUSTER_GAP
-        if not side:
-            continue
-        packed = spaced_positions(side, [anchors[g] for g in side], widths, gap=CLUSTER_GAP)
-        # Move the entire packed envelope, including labels, clear of the central gap.
-        direction = 1 if right else -1
-        inner = min(direction * x - widths[g] / 2 for g, (x, y) in packed.items())
-        shift = direction * (clearance - inner)
-        centers.update({g: (x + shift, y) for g, (x, y) in packed.items()})
+    # Pack both sets together so adjacent topics can fill the space around dark humor.
+    flagged = [g for g in order if g in offensive]
+    others = [g for g in order if g not in offensive]
+    if flagged and others:
+        flagged.sort(key=lambda g: g != "dark humor")
+        order = flagged + others
+        sides = {g: 1 if g in offensive else -1 for g in order}
+        inner = flagged[0]
+        anchors[inner] = (0, 0)
+        for g in flagged[1:]:
+            anchors[g] = (widths[inner] / 2, anchors[g][1] / 2)
+        # Estimate the radius of the other topics from their combined area.
+        radius = math.sqrt(sum(widths[g] ** 2 for g in others)) / 2
+        for g in others:
+            x, y = anchors[g]
+            anchors[g] = (min(0, x - radius), y)
+    else:
+        sides = None
+    centers = spaced_positions(order, [anchors[g] for g in order], widths, gap=CLUSTER_GAP, sides=sides)
     positions = {rid: centers[g] + point for g in regions for rid, point in offsets[g].items()}
     for term, heading in headings.items():
         x, y = centers[term]
